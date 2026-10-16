@@ -10,7 +10,7 @@ description: 把视频链接（YouTube/Bilibili 等）或 GitHub 仓库链接提
 - 校验、Canvas 坐标布局、防覆盖写入 vault → `scripts/v2o_finalize.py`
 - 你（模型）→ 读 transcript.md，写 `note.md` 和 `canvas_spec.json`
 
-下文 `$SKILL` 指本 skill 目录（`~/.claude/skills/video-to-obsidian`）。
+下文 `$SKILL` 指本 skill 目录（`~/.agents/skills/video-to-obsidian`，canonical 真源；`~/.claude/skills/` 与 `~/.cursor/skills/` 下是指向它的软链）。
 
 ## 入口
 
