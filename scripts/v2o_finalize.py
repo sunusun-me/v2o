@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""v2o 第 5-6 步（确定性）：校验模型产出 → 生成 Canvas → 安全写入 vault
+
+用法: v2o_finalize.py <工作目录> [--dry-run]
+读取: <工作目录>/ctx.json, note.md, canvas_spec.json
+写入: $VAULT/<YYYY-MM-DD 中文标题>.md 和同名 .canvas（同名已存在则加 (2)，永不覆盖）
+退出码: 0 成功（stdout 打印 JSON 结果） / 1 校验失败（stderr 列出全部问题，vault 不做任何改动）
+"""
+import json, math, os, re, sys, uuid
+
+VAULT = os.path.expanduser(os.environ.get("V2O_VAULT", "~/Documents/Obsidian"))
+BAD = r'[\\/:*?"<>|#^\[\]]'
+
+
+def die(errs, warns):
+    for w in warns:
+        print("⚠️ ", w, file=sys.stderr)
+    for e in errs:
+        print("❌", e, file=sys.stderr)
+    print(f"\n校验失败：{len(errs)} 个错误。按上面逐条修正产出文件后重跑。vault 未改动。", file=sys.stderr)
+    sys.exit(1)
+
+
+def parse_frontmatter(text):
+    m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    if not m:
+        return None, "缺少 frontmatter（文件必须以 --- 开头并以 --- 结束）"
+    try:
+        import yaml
+        fm = yaml.safe_load(m[1])
+        if not isinstance(fm, dict):
+            return None, "frontmatter 不是键值对"
+        return fm, None
+    except ImportError:
+        fm = {}
+        for line in m[1].splitlines():
+            if ":" in line and not line.startswith(" "):
+                k, v = line.split(":", 1)
+                fm[k.strip()] = v.strip()
+        return fm, None
+    except Exception as e:
+        return None, f"frontmatter YAML 解析失败: {e}"
+
+
+def to_sec(t):
+    parts = [int(x) for x in t.split(":")]
+    s = 0
+    for p in parts:
+        s = s * 60 + p
+    return s
+
+
+def link_timestamps(note, ctx):
+    """把模型写的裸时间戳 [12:34] / [1:02:03] 转成可点击链接；已有链接的不动。"""
+    tpl = ctx.get("ts_link") or ""
+    if not tpl:
+        return note
+    return re.sub(r"(?<!\[)\[(\d{1,2}:\d{2}(?::\d{2})?)\](?![(\]])",
+                  lambda m: f"[{m[1]}]({tpl.replace('{sec}', str(to_sec(m[1])))})", note)
+
+
+def check_note(note, ctx, errs, warns):
+    fm, err = parse_frontmatter(note)
+    if err:
+        errs.append(err); return {}
+    for k in ["title", "source", "channel", "published", "created", "type", "tags"]:
+        if k not in fm or fm[k] in (None, ""):
+            errs.append(f"frontmatter 缺少 {k}")
+    if isinstance(fm.get("tags"), list) and any(" " in str(t) for t in fm["tags"]):
+        errs.append("tags 里不能有空格（Obsidian 会断开）")
+    if "[!abstract]" not in note:
+        errs.append("缺少 > [!abstract] 一句话总结")
+    callouts = re.findall(r"^>\s*\[!(\w+)\]", note, re.M)
+    if len(callouts) < 4:
+        errs.append(f"callout 只有 {len(callouts)} 个，至少 4 个（abstract/info/example|warning/question|tip）")
+    links = set(re.findall(r"\[\[([^\]|#]+)", note))
+    if len(links) < 5:
+        errs.append(f"双链只有 {len(links)} 个，至少 5 个核心概念要写成 [[概念]]")
+    if len(links) > 30:
+        warns.append(f"双链 {len(links)} 个偏多，可能稀释知识网")
+    # 时间戳：[mm:ss](...t=Ns) 必须一致且不超过时长
+    dur = ctx.get("duration_sec") or 0
+    stamps = re.findall(r"\[(\d{1,2}:\d{2}(?::\d{2})?)\]\(([^)]+)\)", note)
+    if len(stamps) < 5:
+        errs.append(f"时间戳只有 {len(stamps)} 个，每个知识点都要带 [mm:ss]")
+    for disp, url in stamps:
+        sec = to_sec(disp)
+        m = re.search(r"[?&]t=(\d+)", url)
+        if not m:
+            errs.append(f"时间戳 [{disp}] 的链接里没有 t= 参数"); continue
+        if abs(int(m[1]) - sec) > 2:
+            errs.append(f"时间戳 [{disp}] 显示 {sec}s 但链接是 t={m[1]}")
+        if dur and sec > dur + 5:
+            errs.append(f"时间戳 [{disp}] 超出视频时长 {ctx.get('duration')}")
+    body = note.split("---", 2)[-1]
+    if len(re.sub(r"\s", "", body)) < 1500:
+        warns.append("正文不足 1500 字，深度可能不够")
+    return fm
+
+
+def check_spec(spec, errs, warns):
+    secs = spec.get("sections") or []
+    if not 3 <= len(secs) <= 7:
+        errs.append(f"Canvas 一级模块 {len(secs)} 个，要求 3–7 个")
+    keys = set()
+    for s in secs:
+        keys.add(s.get("key"))
+        pts = s.get("points") or []
+        if not 2 <= len(pts) <= 6:
+            errs.append(f"模块「{s.get('title')}」有 {len(pts)} 个知识点，要求 2–6 个")
+        for p in pts:
+            keys.add(p.get("key"))
+            if len(p.get("text", "")) > 60:
+                warns.append(f"知识点过长（{len(p['text'])} 字），Canvas 卡片会很高：{p['text'][:20]}…")
+    rels = spec.get("relations") or []
+    good = [r for r in rels if r.get("from") in keys and r.get("to") in keys and r.get("label")]
+    if len(good) < 2:
+        errs.append("跨模块关系至少 2 条，且 from/to 必须是已存在的 key、必须有 label")
+    for r in rels:
+        if r not in good:
+            errs.append(f"无效关系: {r}")
+
+
+def build_canvas(spec, note_file):
+    W, GX, GY = 380, 60, 40
+    nid = lambda: uuid.uuid4().hex[:16]
+    h = lambda t: max(70, 30 + 26 * math.ceil(len(t) / 15))
+    nodes, edges, ids = [], [], {}
+    secs = spec["sections"]
+    total = len(secs) * (W + GX) - GX
+    root = nid()
+    nodes.append({"id": root, "type": "file", "file": note_file,
+                  "x": total // 2 - 300, "y": -480, "width": 600, "height": 400})
+    for i, s in enumerate(secs):
+        x, y = i * (W + GX), 0
+        sid = nid(); ids[s["key"]] = sid
+        t = "## " + s["title"]
+        color = str(s.get("color") or (i % 6) + 1)
+        nodes.append({"id": sid, "type": "text", "text": t, "x": x, "y": y,
+                      "width": W, "height": h(t), "color": color})
+        edges.append({"id": nid(), "fromNode": root, "fromSide": "bottom", "toNode": sid, "toSide": "top"})
+        y += h(t) + GY
+        prev = sid
+        for p in s["points"]:
+            pid = nid(); ids[p["key"]] = pid
+            nodes.append({"id": pid, "type": "text", "text": p["text"], "x": x, "y": y,
+                          "width": W, "height": h(p["text"]), "color": color})
+            edges.append({"id": nid(), "fromNode": prev, "fromSide": "bottom", "toNode": pid, "toSide": "top"})
+            y += h(p["text"]) + GY
+            prev = pid
+    for r in spec.get("relations", []):
+        a, b = ids[r["from"]], ids[r["to"]]
+        edges.append({"id": nid(), "fromNode": a, "fromSide": "right", "toNode": b, "toSide": "left",
+                      "label": r["label"], "color": "1"})
+    return {"nodes": nodes, "edges": edges}
+
+
+def free_name(base):
+    n, name = 1, base
+    while os.path.exists(f"{VAULT}/{name}.md") or os.path.exists(f"{VAULT}/{name}.canvas"):
+        n += 1; name = f"{base} ({n})"
+    return name
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__); sys.exit(2)
+    work, dry = sys.argv[1], "--dry-run" in sys.argv
+    errs, warns = [], []
+    ctx = json.load(open(f"{work}/ctx.json", encoding="utf-8"))
+    for f in ["note.md", "canvas_spec.json"]:
+        if not os.path.exists(f"{work}/{f}"):
+            errs.append(f"缺少 {work}/{f}")
+    if errs:
+        die(errs, warns)
+    note = link_timestamps(open(f"{work}/note.md", encoding="utf-8").read(), ctx)
+    try:
+        spec = json.load(open(f"{work}/canvas_spec.json", encoding="utf-8"))
+    except Exception as e:
+        die([f"canvas_spec.json 不是合法 JSON: {e}"], warns)
+    fm = check_note(note, ctx, errs, warns)
+    check_spec(spec, errs, warns)
+    if not os.path.isdir(VAULT):
+        errs.append(f"vault 不存在: {VAULT}")
+    if errs:
+        die(errs, warns)
+
+    title = re.sub(BAD, "", str(fm.get("title") or ctx["title"])).strip()
+    while len(title.encode()) > 200:  # 文件名上限 255 字节，中文 3 字节/字；按字节截，不按字数
+        title = title[:-1]
+    title = title.rstrip(" -—:：,，")
+    prev = f"{work}/result.json"
+    if os.path.exists(prev) and os.path.exists(json.load(open(prev))["note"]):
+        name = json.load(open(prev))["name"]  # 同一轮内重跑：更新自己刚写的文件，不再生成 (2)
+    else:
+        name = free_name(f"{ctx['today']} {title}")
+    canvas = build_canvas(spec, f"{name}.md")
+    json.loads(json.dumps(canvas))  # 自检
+    note = re.sub(r"^canvas:.*$", f'canvas: "[[{name}.canvas]]"', note, count=1, flags=re.M)
+    if not re.search(r"^canvas:", note, re.M):
+        note = note.replace("\n---\n", f'\ncanvas: "[[{name}.canvas]]"\n---\n', 1)
+
+    for w in warns:
+        print("⚠️ ", w, file=sys.stderr)
+    result = {"note": f"{VAULT}/{name}.md", "canvas": f"{VAULT}/{name}.canvas", "name": name,
+              "points": sum(len(s["points"]) for s in spec["sections"]),
+              "unverified": note.count("待核实"), "warnings": len(warns), "dry_run": dry}
+    if not dry:
+        # 先写临时文件再改名，避免 Obsidian 读到半个文件
+        for path, data in [(result["note"], note),
+                           (result["canvas"], json.dumps(canvas, ensure_ascii=False, indent=2))]:
+            open(path + ".tmp", "w", encoding="utf-8").write(data)
+            os.replace(path + ".tmp", path)
+        json.dump(result, open(f"{work}/result.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

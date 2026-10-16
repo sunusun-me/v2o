@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""v2o 第 1-2 步（确定性）：取元数据 + 字幕 → 清洗成带时间戳的 transcript.md + ctx.json
+
+用法: v2o_fetch.py <URL> [--focus "我关心的角度"]
+输出: 打印工作目录路径（stdout 最后一行）。已缓存则直接复用，不重新下载。
+退出码: 0 成功 / 2 参数错误 / 3 无字幕且无法转写 / 4 下载失败
+"""
+import argparse, glob, html, json, os, re, shutil, subprocess, sys, urllib.parse
+from datetime import date
+
+CACHE = os.path.expanduser(os.environ.get("V2O_CACHE", "~/.cache/v2o"))
+COOKIES = os.environ.get("V2O_COOKIES_BROWSER", "")  # 例如 chrome / safari
+MANUAL_PRI = ["zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "en", "en-US", "en-GB"]
+
+
+def log(*a):
+    print("[v2o-fetch]", *a, file=sys.stderr)
+
+
+def ytdlp(args, check=True):
+    cmd = ["yt-dlp", "--no-warnings", "--no-playlist"]
+    if COOKIES:
+        cmd += ["--cookies-from-browser", COOKIES]
+    r = subprocess.run(cmd + args, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        log(r.stderr.strip()[-800:])
+        sys.exit(4)
+    return r
+
+
+def pick_lang(meta):
+    manual = meta.get("subtitles") or {}
+    auto = meta.get("automatic_captions") or {}
+    manual = {k: v for k, v in manual.items() if k != "live_chat"}
+    for k in MANUAL_PRI:
+        if k in manual:
+            return k, "manual"
+    if manual:  # 有人工字幕但不在列表里，取第一个（原语言）
+        return next(iter(manual)), "manual"
+    # 自动字幕：原语言 ASR（-orig）优先，避免机器翻译过的中文
+    orig = [k for k in auto if k.endswith("-orig")]
+    if orig:
+        return orig[0], "auto"
+    vlang = meta.get("language")
+    for k in [vlang, "en", "zh-Hans", "zh"]:
+        if k and k in auto:
+            return k, "auto"
+    return None, None
+
+
+def ts(sec):
+    sec = int(sec)
+    h, m, s = sec // 3600, sec % 3600 // 60, sec % 60
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def parse_srt(path):
+    txt = open(path, encoding="utf-8", errors="ignore").read()
+    cues = []
+    for block in re.split(r"\n\s*\n", txt.replace("\r", "")):
+        m = re.search(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->", block)
+        if not m:
+            continue
+        start = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
+        lines = block.split("\n")
+        idx = next(i for i, l in enumerate(lines) if "-->" in l)
+        text = [html.unescape(re.sub(r"<[^>]+>", "", l)).strip() for l in lines[idx + 1:]]
+        cues.append((start, [t for t in text if t]))
+    return cues
+
+
+def dedupe(cues):
+    """YouTube 自动字幕的滚动重复：一行会在相邻 cue 里重复出现。"""
+    out, last = [], ""
+    for start, lines in cues:
+        for line in lines:
+            if line == last or (last and last.endswith(line)):
+                continue
+            if last and line.startswith(last):  # 增长型重复
+                out[-1] = (out[-1][0], line)
+            else:
+                out.append((start, line))
+            last = line
+    return out
+
+
+def build_transcript(lines, chapters, duration, step=60):
+    joiner = "" if sum(len(re.findall(r"[一-鿿]", l)) for _, l in lines[:50]) > 30 else " "
+    # 分块：有章节按章节，否则长视频每 15 分钟一块
+    if chapters:
+        blocks = [(c.get("start_time", 0), c.get("title", "")) for c in chapters]
+    elif duration and duration > 40 * 60:
+        blocks = [(t, f"第 {i+1} 块") for i, t in enumerate(range(0, int(duration), 900))]
+    else:
+        blocks = [(0, "")]
+    out, seg_start, buf, bi = [], None, [], -1
+
+    def flush():
+        if buf:
+            out.append(f"[{ts(seg_start)}] " + joiner.join(buf))
+
+    for start, line in lines:
+        while bi + 1 < len(blocks) and start >= blocks[bi + 1][0]:
+            flush(); buf, seg_start = [], None
+            bi += 1
+            if blocks[bi][1]:
+                out.append(f"\n## [{ts(blocks[bi][0])}] {blocks[bi][1]}\n")
+        if seg_start is None:
+            seg_start = start
+        if start - seg_start >= step:
+            flush(); buf, seg_start = [], start
+        buf.append(line)
+    flush()
+    return "\n".join(out).strip() + "\n"
+
+
+def ts_link_base(url, extractor):
+    p = urllib.parse.urlparse(url)
+    q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query) if k not in ("t", "start")]
+    base = urllib.parse.urlunparse(p._replace(query=urllib.parse.urlencode(q)))
+    sep = "&" if q else "?"
+    if "youtube" in extractor.lower():
+        return base + sep + "t={sec}s"
+    return base + sep + "t={sec}"
+
+
+def local_id(url):
+    """常见链接本地解析出缓存键，命中缓存时完全不联网。"""
+    m = re.search(r"(?:youtube\.com/(?:watch\?.*?v=|shorts/|live/)|youtu\.be/)([\w-]{11})", url)
+    if m:
+        return f"youtube-{m[1]}"
+    m = re.search(r"bilibili\.com/video/(BV\w{10})", url)
+    if m:
+        p = re.search(r"[?&]p=(\d+)", url)
+        return f"bilibili-{m[1]}" + (f"_p{p[1]}" if p and p[1] != "1" else "")
+    return None
+
+
+def transcribe_audio(url, work):
+    exe = shutil.which("mlx_whisper")
+    if not exe:
+        return None
+    log("无字幕，下载音频用 mlx_whisper 本机转写（较慢）…")
+    ytdlp(["-x", "--audio-format", "m4a", "-o", f"{work}/audio.%(ext)s", url])
+    model = os.environ.get("V2O_WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
+    subprocess.run([exe, f"{work}/audio.m4a", "--model", model,
+                    "--output-format", "srt", "--output-dir", work], check=True)
+    return f"{work}/audio.srt"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("url")
+    ap.add_argument("--focus", default="")
+    ap.add_argument("--refresh", action="store_true", help="忽略缓存重新下载")
+    a = ap.parse_args()
+    if not re.match(r"https?://", a.url):
+        log("不是合法链接:", a.url); sys.exit(2)
+
+    vid = local_id(a.url) or ytdlp(["--print", "%(extractor)s-%(id)s", "--skip-download", a.url]
+                                   ).stdout.strip().splitlines()[-1]
+    vid = re.sub(r"[^\w.-]", "_", vid)
+    work = os.path.join(CACHE, vid)
+    os.makedirs(work, exist_ok=True)
+    meta_p = f"{work}/meta.json"
+
+    if a.refresh or not os.path.exists(f"{work}/transcript.md"):
+        if a.refresh or not os.path.exists(meta_p) or os.path.getsize(meta_p) == 0:
+            raw = ytdlp(["--skip-download", "--dump-single-json", a.url]).stdout  # 失败会直接退出，不留空缓存
+            json.loads(raw)
+            open(meta_p, "w").write(raw)
+        meta = json.load(open(meta_p))
+        lang, kind = pick_lang(meta)
+        srt = None
+        if lang:
+            log(f"字幕: {lang} ({'人工' if kind == 'manual' else '自动'})")
+            flag = "--write-subs" if kind == "manual" else "--write-auto-subs"
+            ytdlp(["--skip-download", flag, "--sub-langs", lang, "--convert-subs", "srt",
+                   "-o", f"{work}/sub.%(ext)s", a.url])
+            found = glob.glob(f"{work}/sub*.srt")
+            srt = found[0] if found else None
+        if not srt:
+            srt = transcribe_audio(a.url, work)
+            kind, lang = "asr", "auto"
+        if not srt:
+            log("没有字幕，也没有安装 mlx_whisper（pip install mlx-whisper）"); sys.exit(3)
+        lines = dedupe(parse_srt(srt))
+        open(f"{work}/transcript.md", "w", encoding="utf-8").write(
+            build_transcript(lines, meta.get("chapters"), meta.get("duration")))
+        sub_info = {"lang": lang, "kind": kind}
+    else:
+        log("命中缓存:", work)
+        meta = json.load(open(meta_p))
+        sub_info = (json.load(open(f"{work}/ctx.json")).get("subtitle")
+                    if os.path.exists(f"{work}/ctx.json") else {})
+
+    up = meta.get("upload_date") or ""
+    ctx = {
+        "url": meta.get("webpage_url") or a.url,
+        "id": meta.get("id"),
+        "title": meta.get("title"),
+        "channel": meta.get("uploader") or meta.get("channel"),
+        "published": f"{up[:4]}-{up[4:6]}-{up[6:]}" if len(up) == 8 else "",
+        "duration_sec": int(meta.get("duration") or 0),
+        "duration": ts(meta.get("duration") or 0),
+        "chapters": [{"start": ts(c.get("start_time", 0)), "title": c.get("title")}
+                     for c in (meta.get("chapters") or [])],
+        "description": (meta.get("description") or "")[:3000],
+        "ts_link": ts_link_base(meta.get("webpage_url") or a.url, meta.get("extractor", "")),
+        "subtitle": sub_info,
+        "focus": a.focus,
+        "today": date.today().isoformat(),
+        "work": work,
+        "transcript_chars": os.path.getsize(f"{work}/transcript.md"),
+    }
+    json.dump(ctx, open(f"{work}/ctx.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    print(work)
+
+
+if __name__ == "__main__":
+    main()

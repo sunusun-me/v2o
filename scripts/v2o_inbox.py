@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""收件箱管理。格式（随手粘链接即可，后面可选写上你关心的角度）：
+
+    - https://www.youtube.com/watch?v=xxx
+    - [ ] https://youtu.be/yyy 重点看估值方法
+
+用法:
+  v2o_inbox.py list  <inbox>                 → 每行输出 "URL\\t关注点"
+  v2o_inbox.py done  <inbox> <URL> <笔记名>  → 移到「## 已处理」并链到笔记
+  v2o_inbox.py fail  <inbox> <URL> <原因>    → 原地记失败次数，满 3 次不再自动重试
+"""
+import re, sys, os
+from datetime import date
+
+URL_RE = re.compile(r"https?://\S+")
+DONE_H, MAX_FAIL = "## 已处理", 3
+
+
+def read(p):
+    if not os.path.exists(p):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w", encoding="utf-8").write(
+            "# 待处理视频\n\n把链接一行一个贴在这里，后面可写关注点。\n\n" + DONE_H + "\n")
+    return open(p, encoding="utf-8").read().split("\n")
+
+
+def write(p, lines):
+    open(p + ".tmp", "w", encoding="utf-8").write("\n".join(lines))
+    os.replace(p + ".tmp", p)
+
+
+def pending(lines):
+    out = []
+    for i, l in enumerate(lines):
+        if l.strip() == DONE_H:
+            break
+        m = URL_RE.search(l)
+        if not m or re.match(r"\s*[-*]\s*\[x\]", l, re.I):
+            continue
+        fails = re.search(r"v2o失败×(\d+)", l)
+        if fails and int(fails[1]) >= MAX_FAIL:
+            continue
+        focus = re.sub(r"<!--.*?-->", "", l[m.end():]).strip()
+        out.append((i, m[0].rstrip(").,，。"), focus))
+    return out
+
+
+def main():
+    cmd, inbox = sys.argv[1], sys.argv[2]
+    lines = read(inbox)
+    if cmd == "list":
+        for _, url, focus in pending(lines):
+            print(f"{url}\t{focus}")
+    elif cmd == "done":
+        url, name = sys.argv[3], sys.argv[4]
+        hit = [i for i, u, _ in pending(lines) if u == url]
+        for i in reversed(hit):
+            del lines[i]
+        if DONE_H not in [l.strip() for l in lines]:
+            lines += ["", DONE_H]
+        j = [l.strip() for l in lines].index(DONE_H)
+        lines.insert(j + 1, f"- [x] {date.today()} [[{name}]] ← {url}")
+        write(inbox, lines)
+    elif cmd == "fail":
+        url, why = sys.argv[3], " ".join(sys.argv[4:])[:80]
+        for i, u, _ in pending(lines):
+            if u == url:
+                l = re.sub(r"\s*<!--.*?-->", "", lines[i])
+                m = re.search(r"v2o失败×(\d+)", lines[i])
+                n = int(m[1]) + 1 if m else 1
+                lines[i] = f"{l} <!-- v2o失败×{n}: {why} -->"
+        write(inbox, lines)
+
+
+if __name__ == "__main__":
+    main()

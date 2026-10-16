@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# v2o V2 — 视频 / GitHub 仓库 → Obsidian 知识笔记 + Canvas
+#
+#   v2o                        处理剪贴板里的链接（先复制链接，再敲 v2o，最省事）
+#   v2o '<URL>' ['<URL>' ...]  立即处理（zsh 里链接要加单引号，否则 ? 和 & 会出错）
+#                              github.com 链接 → 源码解读：总览 + 模块笔记互链 + 架构 Canvas
+#   v2o add ['<URL>'] [关注点] 丢进收件箱；不写链接就取剪贴板
+#   v2o inbox                  处理收件箱里所有待办
+#   v2o status                 看收件箱待办 + 最近一次运行日志
+#   v2o log [-f]               看日志；-f 实时跟随，本轮跑完自动退出
+#   v2o fetch <URL>            只抓取/克隆（调试用，不调模型）
+#   v2o schedule on|off        开/关每日定时（默认 07:00，见 config.sh）
+#
+# 选项：--refresh 忽略缓存重新下载字幕 / 重新克隆仓库
+set -uo pipefail
+
+SKILL="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0")")/.." && pwd)"
+CONF="${V2O_CONFIG:-$HOME/.config/v2o/config.sh}"
+[ -f "$CONF" ] && source "$CONF"
+export V2O_VAULT="${V2O_VAULT:-$HOME/Documents/Obsidian}"
+export V2O_INBOX="${V2O_INBOX:-$V2O_VAULT/_inbox/videos.md}"
+if [ ! -f "$V2O_INBOX" ]; then  # 改过文件名但 config 没跟上：自动找另一种写法，避免新建一个空收件箱
+  for alt in "${V2O_INBOX%.md}" "$V2O_INBOX.md"; do
+    case "$alt" in *.md) [ -f "$alt" ] && { echo "提示：收件箱用的是 ${alt}，请同步修改 ${CONF}" >&2; V2O_INBOX="$alt"; break; };; esac
+  done
+fi
+export V2O_CACHE="${V2O_CACHE:-$HOME/.cache/v2o}"
+export V2O_COOKIES_BROWSER="${V2O_COOKIES_BROWSER:-}"
+V2O_MODEL="${V2O_MODEL:-opus}"
+V2O_HOUR="${V2O_HOUR:-7}"
+V2O_MINUTE="${V2O_MINUTE:-0}"
+LOG="$HOME/Library/Logs/v2o.log"; mkdir -p "$(dirname "$LOG")" "$V2O_CACHE"
+PLIST="$HOME/Library/LaunchAgents/ai.v2o.inbox.plist"
+REFRESH=""
+
+say()  { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" | tee -a "$LOG" >&2; }
+notify() { command -v osascript >/dev/null && osascript -e "display notification \"$2\" with title \"$1\"" 2>/dev/null || true; }
+
+lock() {
+  if ! mkdir "$V2O_CACHE/.lock" 2>/dev/null; then
+    say "另一个 v2o 正在运行（$V2O_CACHE/.lock）。若确认没有，删掉该目录再试。"; exit 9
+  fi
+  trap 'rmdir "$V2O_CACHE/.lock" 2>/dev/null' EXIT
+}
+
+PROMPT_TMPL='使用 video-to-obsidian skill 的「提炼」流程处理这个视频。
+工作目录：__W__（ctx.json 是元数据，transcript.md 是清洗好的带时间戳字幕）。
+你只需要：
+1. 按 skill 第 3 步两遍提炼，用 rg 在 vault「__VAULT__」里找已有笔记做双链；
+2. 写出 __W__/note.md 和 __W__/canvas_spec.json（格式见 skill）；
+3. 运行：python3 __SKILL__/scripts/v2o_finalize.py __W__
+   若报错，逐条修正 note.md / canvas_spec.json 后重跑，直到退出码为 0。
+不要直接往 vault 写文件，写入由 finalize 完成。全部用中文。'
+
+REPO_PROMPT_TMPL='使用 video-to-obsidian skill 处理这个 GitHub 仓库：先读 __SKILL__/REPO.md，严格按它执行。
+工作目录：__W__（ctx.json 是元数据，repomap.md 是代码地图，src/ 是源码，产出写到 __W__/out/）。
+vault：__VAULT__（只用 rg 查已有笔记做双链，不要往里写）。
+完成后运行：python3 __SKILL__/scripts/r2o_finalize.py __W__
+若报错，逐条修正 out/ 里的文件后重跑，直到退出码为 0。全部用中文。'
+
+process_one() {  # $1=url $2=focus  → 成功时 echo 笔记名
+  local url="$1" focus="${2:-}" W kind=video fetch=v2o_fetch.py fin=v2o_finalize.py tmpl="$PROMPT_TMPL" need=transcript.md
+  case "$url" in https://github.com/*|http://github.com/*)
+    kind=repo; fetch=r2o_fetch.py; fin=r2o_finalize.py; tmpl="$REPO_PROMPT_TMPL"; need=repomap.md;; esac
+  say "▶ $url ${focus:+（关注：${focus}）}"
+  W="$(python3 "$SKILL/scripts/$fetch" "$url" --focus "$focus" $REFRESH 2>>"$LOG")"
+  local rc=$?; W="${W##*$'\n'}"
+  if [ $rc -ne 0 ] || [ ! -f "$W/$need" ]; then
+    case "$kind:$rc" in
+      video:3) FAIL_WHY="无字幕";; video:4) FAIL_WHY="下载失败(可设 V2O_COOKIES_BROWSER)";;
+      repo:2) FAIL_WHY="不是有效的 GitHub 仓库链接";; repo:4) FAIL_WHY="克隆失败(私有仓库或网络问题)";;
+      *) FAIL_WHY="抓取失败 rc=$rc";; esac
+    say "✗ $FAIL_WHY"; echo "$FAIL_WHY" >"$V2O_CACHE/.why"; return 1
+  fi
+  rm -f "$W/result.json"
+  if [ "$kind" = repo ]; then rm -rf "$W/out.prev"; [ -d "$W/out" ] && mv "$W/out" "$W/out.prev"; mkdir -p "$W/out/modules"; fi
+  local prompt="${tmpl//__W__/$W}"; prompt="${prompt//__VAULT__/$V2O_VAULT}"; prompt="${prompt//__SKILL__/$SKILL}"
+  ( cd "$W" && claude -p "$prompt" --model "$V2O_MODEL" --permission-mode acceptEdits \
+      --add-dir "$V2O_VAULT" --add-dir "$SKILL" \
+      --allowedTools "Read" "Write" "Edit" "Glob" "Grep" "Bash(rg:*)" \
+                     "Bash(python3 $SKILL/scripts/$fin:*)" \
+      >>"$LOG" 2>&1 )
+  if [ -f "$W/result.json" ]; then
+    python3 - "$W/result.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+print(r["name"])
+s = r.get("summary") or f'{r["points"]} 个知识点 · 待核实 {r["unverified"]} · 警告 {r["warnings"]}'
+print("  " + s, file=sys.stderr)
+PY
+    return 0
+  fi
+  FAIL_WHY="提炼/校验未通过，见 $LOG"; say "✗ $FAIL_WHY"; echo "$FAIL_WHY" >"$V2O_CACHE/.why"; return 1
+}
+
+run_list() {  # stdin: "url\tfocus" 行；$1=inbox|direct
+  local mode="$1" ok=0 bad=0 summary="" name url focus
+  while IFS=$'\t' read -r url focus; do
+    [ -z "$url" ] && continue
+    rm -f "$V2O_CACHE/.why"
+    if name="$(process_one "$url" "$focus" </dev/null)"; then
+      ok=$((ok+1)); summary+="✓ $name"$'\n'
+      [ "$mode" = inbox ] && python3 "$SKILL/scripts/v2o_inbox.py" done "$V2O_INBOX" "$url" "$name"
+    else
+      FAIL_WHY="$(cat "$V2O_CACHE/.why" 2>/dev/null || echo 未知错误)"
+      bad=$((bad+1)); summary+="✗ $url — $FAIL_WHY"$'\n'
+      [ "$mode" = inbox ] && python3 "$SKILL/scripts/v2o_inbox.py" fail "$V2O_INBOX" "$url" "$FAIL_WHY"
+    fi
+  done
+  printf '\n==== v2o 完成：成功 %d，失败 %d ====\n%s' "$ok" "$bad" "$summary" | tee -a "$LOG"
+  [ $((ok+bad)) -gt 0 ] && notify "v2o" "成功 ${ok}，失败 ${bad}"
+  [ $bad -eq 0 ]
+}
+
+schedule() {
+  case "${1:-}" in
+    on)
+      mkdir -p "$(dirname "$PLIST")"
+      cat >"$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>ai.v2o.inbox</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/zsh</string><string>-lc</string><string>"$HOME/.local/bin/v2o" inbox</string></array>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>$V2O_HOUR</integer><key>Minute</key><integer>$V2O_MINUTE</integer></dict>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict></plist>
+EOF
+      launchctl bootout "gui/$(id -u)/ai.v2o.inbox" 2>/dev/null
+      launchctl bootstrap "gui/$(id -u)" "$PLIST" && \
+        echo "已开启：每天 $(printf %02d:%02d "$V2O_HOUR" "$V2O_MINUTE") 自动处理收件箱（若当时在睡眠，唤醒后补跑；关机则跳过当天）。"
+      echo "立即试跑一次：launchctl kickstart gui/$(id -u)/ai.v2o.inbox" ;;
+    off)
+      launchctl bootout "gui/$(id -u)/ai.v2o.inbox" 2>/dev/null; rm -f "$PLIST"; echo "已关闭每日定时。" ;;
+    *) launchctl print "gui/$(id -u)/ai.v2o.inbox" >/dev/null 2>&1 && echo "定时：开" || echo "定时：关" ;;
+  esac
+}
+
+show_log() {
+  if [ "${1:-}" != "-f" ]; then tail -n 40 "$LOG"; return; fi
+  if [ ! -d "$V2O_CACHE/.lock" ]; then echo "（当前没有 v2o 在运行，显示最近日志）"; tail -n 40 "$LOG"; return; fi
+  local f; f="$(mktemp -u)"; mkfifo "$f"
+  tail -n 5 -f "$LOG" >"$f" & local tp=$!
+  trap 'kill $tp 2>/dev/null; rm -f "$f"' RETURN INT
+  local done=""
+  while :; do
+    if [ -n "$done" ]; then IFS= read -r -t 3 l || break; else IFS= read -r l || break; fi
+    printf '%s\n' "$l"
+    case "$l" in *"==== v2o 完成"*) done=1;; esac
+    [ -z "$done" ] && [ ! -d "$V2O_CACHE/.lock" ] && done=1
+  done <"$f"
+  kill $tp 2>/dev/null; rm -f "$f"
+}
+
+clip_urls() { command -v pbpaste >/dev/null && pbpaste | grep -Eo 'https?://[^[:space:]"<>]+' | awk '!s[$0]++'; }
+if [ $# -eq 0 ]; then
+  URLS="$(clip_urls)"
+  [ -z "$URLS" ] && { sed -n '2,/^set -uo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; echo; echo "（剪贴板里没有链接）"; exit 0; }
+  echo "剪贴板里的链接："; echo "$URLS" | sed 's/^/  /'
+  set -- $URLS
+fi
+ARGS=(); for a in "$@"; do [ "$a" = "--refresh" ] && REFRESH="--refresh" || ARGS+=("$a"); done
+set -- ${ARGS[@]+"${ARGS[@]}"}
+[ $# -eq 0 ] && { echo "缺少链接"; exit 2; }
+
+case "$1" in
+  add)    shift
+          if [ $# -eq 0 ] || ! [[ "$1" =~ ^https?:// ]]; then
+            C="$(clip_urls | head -1)"; [ -z "$C" ] && { echo "没有链接：参数和剪贴板里都没找到"; exit 2; }
+            set -- "$C" "$@"
+          fi
+          [ -f "$V2O_INBOX" ] || python3 "$SKILL/scripts/v2o_inbox.py" list "$V2O_INBOX" >/dev/null
+          printf -- '- %s\n' "$*" | python3 -c '
+import sys;p=sys.argv[1];line=sys.stdin.read()
+t=open(p,encoding="utf-8").read();k=t.find("## 已处理")
+t=t[:k]+line+"\n"+t[k:] if k>=0 else t.rstrip("\n")+"\n"+line
+open(p,"w",encoding="utf-8").write(t)' "$V2O_INBOX" && echo "已加入收件箱：$V2O_INBOX" ;;
+  inbox)  lock; say "== 收件箱 $V2O_INBOX =="
+          python3 "$SKILL/scripts/v2o_inbox.py" list "$V2O_INBOX" | run_list inbox ;;
+  status) echo "收件箱：$V2O_INBOX"; python3 "$SKILL/scripts/v2o_inbox.py" list "$V2O_INBOX" | sed 's/^/  待办 /'
+          schedule; echo "--- 最近日志 ---"; tail -n 15 "$LOG" 2>/dev/null ;;
+  log)    shift; show_log "${1:-}" ;;
+  fetch)  shift; case "$1" in *github.com/*) python3 "$SKILL/scripts/r2o_fetch.py" "$1" $REFRESH;; *) python3 "$SKILL/scripts/v2o_fetch.py" "$1" $REFRESH;; esac ;;
+  schedule) shift; schedule "${1:-}" ;;
+  -h|--help|help) sed -n '2,/^set -uo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
+  *)      lock; printf '%s\t\n' "$@" | run_list direct ;;
+esac
