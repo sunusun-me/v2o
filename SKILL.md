@@ -52,6 +52,9 @@ transcript 很长时按 `## [..]` 分块用 offset/limit 分段读，**不要只
 ## 2.5 引擎（无头 `v2o` 命令）
 视频默认 `V2O_ENGINE=hy4`：`scripts/v2o_llm.py` 经 new-api 网关调 hy4 起草 → `v2o_lint.py <note> <W>` 质检三类问题：啰嗦（补充/套话/重复句/callout 超额）、遗漏（正文低于字幕字数的 40%，或某时段没有任何时间戳）、事实锚定（数字/外文词/带「·」人名在字幕里找不到，且该行没标「补充/待核实」）→ 有问题时做一轮修订（守卫：时间戳覆盖 ≥90%、知识点不减、问题数下降、过 finalize，否则保留草稿）→ finalize 修错 ≤2 轮。
 仍失败时两级兜底：先让 Claude（`V2O_REPAIR_MODEL`，默认 sonnet）只按 finalize 报错修 hy4 稿；还不行才由 `V2O_MODEL` 从字幕完整重写。`V2O_REPAIR_MODEL=off` 跳过修稿。
+网关不可用（起草调用失败，退出码 6）时默认暂停：本条及之后的链接留在收件箱、不记失败次数、不调 Claude；`V2O_GATEWAY_DOWN=claude` 改为照旧回退。
+在终端里运行时逐阶段显示进度（hy4 流式 token 数、质检、修订、校验写入）；`~/.local/share/v2o/venv` 装了 rich 就原地刷新，否则纯文本；定时任务只写日志。
+改提示词或阈值后用 `scripts/v2o_bench.py <输出目录> <缓存id>…` 拿缓存字幕回归对比（只调 hy4，写临时 vault）。
 每版草稿存进 `$W/drafts/`，过程记录在 `$W/llm_log.json`，`result.json` 的 `engine` 字段标明实际引擎。网关 key 放 `~/.config/v2o/llm.key`。`V2O_ENGINE=claude` 只用 Claude；仓库链接始终用 Claude。
 
 ## 3. 两遍提炼（深度来源）
