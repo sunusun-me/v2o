@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""v2o_lint 事实锚定（ground）的单元测试。运行: python3 tests/test_lint.py"""
+import json, os, sys, tempfile, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
+from v2o_lint import ground  # noqa: E402
+
+CTX = {"title": "Spanda Kārikā 精读", "channel": "snowsir", "description": ""}
+
+
+def toks(note_body, transcript, ctx=CTX):
+    note = "---\ntitle: x\n---\n" + note_body
+    return [t for t, _ in ground(note, transcript, ctx)]
+
+
+class Ground(unittest.TestCase):
+    # 评审反例 1：子串比较让 100 混进 1000
+    def test_number_not_substring(self):
+        self.assertIn("100万", "".join(toks("- 用户规模 100 万人", "[00:01] 用户规模1000万人")).replace(" ", ""))
+
+    # 评审反例 2：中文数字
+    def test_chinese_numeral_matches_arabic(self):
+        self.assertEqual(toks("- 每月成本 4000 美元", "[00:01] 每月成本四千美元"), [])
+
+    def test_wan_unit(self):
+        self.assertEqual(toks("- 收入 1.5 万", "[00:01] 收入一万五千"), [])
+        self.assertEqual(toks("- 收入 15000", "[00:01] 收入1.5万"), [])
+
+    def test_thousands_separator(self):
+        self.assertEqual(toks("- 毛利 15000 美元", "[00:01] 毛利15,000美元"), [])
+
+    # 评审反例 3：补充行里的近形人名（巴丰特 → 巴菲特）
+    def test_near_form_name_in_supplement_line(self):
+        tr = "[00:01] 巴丰特是国际清算银行的首席执行官。\n[00:30] 失去巴丰特的传输。\n[01:00] 巴丰特还会回来吗"
+        self.assertIn("巴菲特", toks("- （补充）巴菲特并非国际清算银行负责人。", tr))
+
+    def test_supplement_line_otherwise_skipped(self):
+        self.assertEqual(toks("- （补充）这与 Kahneman 1979 年的研究一致。", "[00:01] 讲决策"), [])
+
+    # A/B 评测暴露的误报
+    def test_channel_from_metadata_not_flagged(self):
+        self.assertEqual(toks("> snowsir · 1:06:12", "[00:01] 大家好"), [])
+
+    def test_diacritics_word_not_split(self):
+        self.assertEqual(toks("- 《Spanda Kārikā》是核心著作", "[00:01] Spanda Karika 是核心著作"), [])
+
+    def test_latin_word_boundary(self):  # 字幕里有 Tantric，不代表 Tant 也在
+        self.assertIn("Tant", toks("- Tant 是缩写", "[00:01] Tantric practice"))
+
+    # 第二轮回归（30 篇 A/B 笔记）暴露的误报
+    def test_traditional_units(self):
+        self.assertEqual(toks("- 700 亿参数模型", "[00:01] 700 億參數的模型"), [])
+
+    def test_k_suffix_and_omitted_k(self):
+        self.assertEqual(toks("- 上月约 14,000 美元", "[00:01] it was 14k actually"), [])
+        self.assertEqual(toks("- 本月 15700 美元", "[00:01] like 15.7 and then"), [])
+
+    def test_camel_case_split(self):
+        self.assertEqual(toks("| TikTokLive | 直播拍卖 |", "[00:01] TikTok live auctions"), [])
+
+    def test_already_marked_unverified_skips_near_form(self):
+        tr = "[00:01] 古哈特定律\n[00:02] 古哈特说\n[00:03] 古哈特"
+        self.assertEqual(toks("- 古德哈特定律（待核实）", tr), [])
+
+    def test_unverified_elsewhere_in_line_still_checks_name(self):  # Haiku 实例：行尾的待核实说的是别的事
+        tr = "[00:01] 巴丰特是国际清算银行的首席执行官\n[00:30] 失去巴丰特的传输"
+        self.assertIn("巴菲特", toks("- （补充）巴菲特（Warren Buffett）并非该行首席执行官；字幕所指人物及该机构现任负责人待核实。", tr))
+
+    def test_b_unit_on_note_side(self):
+        self.assertEqual(toks("- 训练 70B 模型", "[00:01] 700 億參數的模型"), [])
+
+    def test_platform_name_and_k_unit(self):
+        self.assertEqual(toks("- 对自己的 YouTube 频道而言", "[00:01] 观看次数"), [])
+        self.assertEqual(toks("- 本月已到 15.7K", "[00:01] like 15.7 and then"), [])
+
+    def test_unverified_in_same_clause_far_away(self):
+        tr = "[00:01] 古哈特定律\n[00:02] 古哈特说"
+        self.assertEqual(toks("- 古德哈特定律（字幕作「故哈特/古哈特/哈古特」，待核实）：指标", tr), [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

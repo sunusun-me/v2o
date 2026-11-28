@@ -32,7 +32,8 @@ BOILER = ["不可证伪", "无法外部", "需外部", "没有可核对", "无�
           "难以复核", "未见可核对", "缺少可验证", "只来自讲述者", "来自单一叙述", "均为讲述者"]
 TS = re.compile(r"\[(\d{1,2}:\d{2}(?::\d{2})?)\](\([^)]*\))?")
 GROUND_OK = ("补充", "待核实", "推断")  # 行内有这些标记，说明作者已声明不是字幕原话
-COMMON = {"ai", "agi", "asr", "ceo", "url", "pdf", "ufo", "id", "app", "api", "vs"}  # 通用缩写不算事实
+COMMON = {"ai", "agi", "asr", "ceo", "url", "pdf", "ufo", "id", "app", "api", "vs", "youtube", "tiktok", "bilibili",
+          "github", "google", "apple", "openai", "chatgpt", "gpt", "obsidian", "canvas"}  # 通用缩写不算事实
 
 
 def body_of(note):
@@ -113,24 +114,119 @@ def under(note, tr, lines, dur):
     return issues, gaps, uncovered, len(wins)
 
 
-def ground(note, tr):
-    """事实锚定：数字、外文词、带「·」的人名必须能在字幕找到，除非该行已标补充/待核实。"""
-    trn = norm(re.sub(r"(?<=\d),(?=\d{3})", "", tr))  # 字幕常写 15,000，笔记写 15000
+CN_DIG = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+CN_UNIT = {"十": 10, "百": 100, "千": 1000}
+BIG = {"万": 10 ** 4, "亿": 10 ** 8, "萬": 10 ** 4, "億": 10 ** 8}
+UNIT = {"万": 1e4, "萬": 1e4, "亿": 1e8, "億": 1e8, "千": 1e3, "百": 1e2, "k": 1e3, "K": 1e3, "M": 1e6, "B": 1e9}
+# 音译外国人名常用字：近形人名检查只在三个字都属于这个集合时才比对，避免普通词组误报
+TRANSLIT = set("巴菲丰芳风特斯克罗琼伊阿尔德里诺莫瓦维威尼纳卡拉马汉森逊顿登布普格吉基奇约翰乔治姆詹埃艾奥欧乌兰伦林利莉"
+               "丽娜妮塔泰托多杜迪蒂默墨米密曼蒙门梅迈麦玛萨塞赛索苏帕佩皮彼波泊哈赫亨霍胡希西谢夏肖什沙舍施舒费弗福"
+               "夫法凡范芬科柯可库奎坎肯金加盖戈古贾捷齐茨兹泽扎宰赞佐琴钦图洛雷蕾瑞芮鲁路露卢罗勒莱赖朗")
+
+
+def cn_num(s):
+    """中文数字串 → 数值：四千、一万五（=15000）、三百万、二零二七（逐位）。解析不了返回 None。"""
+    if not s:
+        return None
+    if all(c in CN_DIG for c in s):
+        return int("".join(str(CN_DIG[c]) for c in s)) if len(s) > 1 else CN_DIG[s]
+    total, sec, num, last_unit = 0, 0, 0, 1
+    for c in s:
+        if c in CN_DIG:
+            num = CN_DIG[c]
+        elif c in CN_UNIT:
+            sec += (num or 1) * CN_UNIT[c]; num = 0; last_unit = CN_UNIT[c]
+        elif c in BIG:
+            total += (sec + num) * BIG[c]; sec = num = 0; last_unit = BIG[c]
+        else:
+            return None
+    if num and last_unit >= 100 and s[-1] in CN_DIG and s[-2] not in "零〇":
+        num *= last_unit // 10  # 口语省略末位单位：一万五 = 15000、三千二 = 3200
+    return total + sec + num
+
+
+def num_values(text):
+    """文本里出现的所有数值（阿拉伯数字含 万/亿 单位、去千分位逗号；中文数字）。"""
+    text = re.sub(r"(?<=\d),(?=\d{3})", "", text)
+    vals = set()
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*([万萬亿億千百]|[kKMB](?![A-Za-z]))?", text):
+        v = float(m[1])
+        vals.add(v)
+        if m[2]:
+            vals.add(round(v * UNIT[m[2]], 6))
+    for m in re.finditer(r"[零〇一二两三四五六七八九十百千万亿萬億]+", text):
+        v = cn_num(m[0])
+        if v is not None:
+            vals.add(float(v))
+    return vals
+
+
+CAMEL = r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])"
+
+
+def deaccent(s):
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
+
+
+def ground(note, tr, ctx=None):
+    """事实锚定（确定性）。返回 [(可疑词, 所在行)]：
+    - 数字按数值比较（含中文数字、万/亿、千分位逗号），不再用子串；
+    - 外文词按词比较（去变音符），短语里任一词字幕里没有就报；
+    - 带「·」的人名在字幕里找不到；
+    - 近形音译人名（巴菲特 vs 字幕里反复出现的巴丰特），补充/待核实行也查。
+    参照文本 = 字幕 + ctx 里的标题、频道、简介。"""
+    ref = tr + "\n" + " ".join(str((ctx or {}).get(k) or "") for k in ("title", "channel", "description"))
+    refn = norm(re.sub(r"(?<=\d),(?=\d{3})", "", ref))
+    ref_nums = num_values(ref)
+    ref_words = {w.lower() for w in re.findall(CAMEL, deaccent(ref))}
+    grams = {}
+    for run in re.findall(r"[\u4e00-\u9fff]+", tr):
+        for i in range(len(run) - 2):
+            grams[run[i:i + 3]] = grams.get(run[i:i + 3], 0) + 1
     miss = []
     for line in body_of(note).splitlines():
-        if line.startswith("#") or any(k in line for k in GROUND_OK):
+        if line.startswith("#"):
             continue
         l = re.sub(r"\]\([^)]*\)", "]", line)
         l = TS.sub("", l)
         l = re.sub(r"\[\[[^\]]*\]\]|\[![a-z]+\]|`[^`]*`|https?://\S+", "", l)
-        toks = [n for n in re.findall(r"(?<![\d.])\d{2,}(?:\.\d+)?", l) if n not in trn]
-        toks += [m for m in re.findall(r"[A-Za-z][A-Za-z\-]{2,}(?: [A-Za-z][A-Za-z\-]+)*", l) if norm(m) not in trn and norm(m) not in COMMON]
-        for m in re.finditer(r"([\u4e00-\u9fff]{1,6})·([\u4e00-\u9fff]{1,6})", l):
-            h, t = m[1], m[2]  # 正则会把前后的普通汉字也吞进来，取「姓的尾部+名的头部」任一组合命中即可
-            if not any(h[-i:] + t[:j] in trn for i in range(1, min(4, len(h)) + 1) for j in range(1, min(4, len(t)) + 1)
-                       if i + j >= 3):
-                toks.append(m[0])
-        miss += [(x, line.strip()[:60]) for x in toks]
+        l = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "", l)  # 时长、未加括号的时间
+        toks = []
+        if not any(k in line for k in GROUND_OK):  # 补充/待核实行：作者已声明不是字幕原话，只做近形检查
+            for m in re.finditer(r"(?<![\d.])(\d+(?:\.\d+)?)(\s*[万萬亿億]|[kKMB](?![A-Za-z])|)", re.sub(r"(?<=\d),(?=\d{3})", "", l)):
+                v = round(float(m[1]) * UNIT.get(m[2].strip(), 1), 6)  # 带单位按换算后的值比
+                # 口语常省略 k：字幕「15.7」、笔记「15700」
+                unit = m[2].strip()
+                omit_k = ((not unit and v >= 1000 and (v / 1000) % 1 and round(v / 1000, 6) in ref_nums)
+                          or (unit in ("k", "K", "M", "B") and float(m[1]) in ref_nums))  # 英文口语常省略量级
+                if v >= 10 and v not in ref_nums and not omit_k:
+                    toks.append(m[0].strip())
+            for ph in re.findall(r"[A-Za-z][A-Za-z\-]*(?: [A-Za-z][A-Za-z\-]*)*", deaccent(l)):
+                words = [w.lower() for w in re.findall(CAMEL, ph)]  # 两侧同样拆驼峰：TikTokLive = TikTok live
+                if ph.lower() not in COMMON and any(len(w) >= 3 and w not in ref_words and w not in COMMON for w in words):
+                    toks.append(ph)
+            for m in re.finditer(r"([\u4e00-\u9fff]{1,6})·([\u4e00-\u9fff]{1,6})", l):
+                h, t = m[1], m[2]  # 正则会把前后的普通汉字也吞进来，取「姓的尾部+名的头部」任一组合命中即可
+                if not any(h[-i:] + t[:j] in refn for i in range(1, min(4, len(h)) + 1) for j in range(1, min(4, len(t)) + 1)
+                           if i + j >= 3):
+                    toks.append(m[0])
+        for run in re.findall(r"[\u4e00-\u9fff]+", l):
+            for i in range(len(run) - 2):
+                g = run[i:i + 3]
+                if g in grams or not all(c in TRANSLIT for c in g):
+                    continue
+                k = l.find(g)
+                if "待核实" in re.split(r"[。；;]", l[k:])[0]:  # 同一分句里已标待核实：作者已经自己标出来了
+                    continue
+                for pos in range(3):
+                    alt = [k for k, n in grams.items() if n >= 2 and k[:pos] == g[:pos] and k[pos + 1:] == g[pos + 1:]
+                           and k[pos] in TRANSLIT]
+                    if alt:
+                        toks.append(g)
+                        line = f"字幕里是「{alt[0]}」：{line.strip()}"
+                        break
+        miss += [(x, line.strip()[:60]) for x in dict.fromkeys(toks)]
     return miss
 
 
@@ -184,7 +280,11 @@ def lint(note, W=None):
         issues += u
         stats["under_n"], stats["gaps"] = len(u), gaps
         stats["coverage"] = f"{nwin - unc}/{nwin}"
-        g = ground(note, tr)
+        try:
+            ctx = json.load(open(os.path.join(W, "ctx.json"), encoding="utf-8"))
+        except (OSError, ValueError):
+            ctx = {}
+        g = ground(note, tr, ctx)
         if g:
             issues.append("字幕里找不到这些数字/外文词/人名，且所在行没标「补充」或「待核实」——核对字幕改正，"
                           "或在该行注明「待核实」/「（补充）」：" + "；".join(f"「{x}」（{ln}）" for x, ln in g[:15]))
