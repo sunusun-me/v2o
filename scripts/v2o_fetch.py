@@ -147,13 +147,22 @@ def ar_bili_meta(bvid, url):
             "webpage_url": v.get("url") or url, "extractor": "BiliBili", "v2o_source": "agent-reach"}
 
 
+def ar_logged_in():
+    """扫码流程可能「成功退出」却存下空凭证，所以要看 sessdata 是否非空，不能只看文件在不在。"""
+    try:
+        d = json.load(open(f"{AR_HOME}/.bilibili-cli/credential.json", encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return bool(str(d.get("sessdata") or "").strip())
+
+
 def ar_bili_srt(bvid, work):
     """用 Agent Reach 取 B 站字幕（带时间轴），写成 srt；取不到返回 None。"""
     sub = (ar_bili(bvid, subtitle=True) or {}).get("subtitle") or {}
     items = [i for i in sub.get("items") or [] if (i.get("content") or "").strip()]
     if not items:
-        log("Agent Reach 也没取到字幕" + ("（未登录：运行 agent-reach login bilibili 扫码）"
-                                     if not os.path.exists(f"{AR_HOME}/.bilibili-cli/credential.json") else ""))
+        log("Agent Reach 也没取到字幕" + ("" if ar_logged_in() else
+                                     "（未登录或登录没完成：运行 agent-reach login bilibili，扫码后在手机上点「确认登录」）"))
         return None
 
     def t(x):
