@@ -55,6 +55,7 @@ transcript 很长时按 `## [..]` 分块用 offset/limit 分段读，**不要只
 视频默认 `V2O_ENGINE=hy4`：`scripts/v2o_llm.py` 经 new-api 网关调 hy4 起草 → `v2o_lint.py <note> <W>` 质检三类问题：啰嗦（补充/套话/重复句/callout 超额）、遗漏（正文低于字幕字数的 40%，或某时段没有任何时间戳）、事实锚定（数字/外文词/带「·」人名在字幕里找不到，且该行没标「补充/待核实」）→ 有问题时做一轮修订（守卫：时间戳覆盖 ≥90%、知识点不减、问题数下降、过 finalize，否则保留草稿）→ finalize 修错 ≤2 轮。
 仍失败时两级兜底：先让 Claude（`V2O_REPAIR_MODEL`，默认 sonnet）只按 finalize 报错修 hy4 稿；还不行才由 `V2O_MODEL` 从字幕完整重写。`V2O_REPAIR_MODEL=off` 跳过修稿。
 `v2o_llm.py` 退出码：6 网关不可用（连不上 / 5xx / 429）、7 配置错误（缺 key / 401 / 403）、1 没有稿子、2 有稿未过校验。6 和 7 默认暂停：本条及之后的链接留在收件箱、不记失败次数、不调 Claude（6 可用 `V2O_GATEWAY_DOWN=claude` 改为回退）。2 先 Claude 修稿再重写；1 直接重写（此前已用关推理的 hy4 免费重试过一次）。
+任务说明 `V2O_LLM_PROMPT`：slim（默认，`references/prompt-llm.md`，无工具单次调用专用，改写作规则改这份）/ full（SKILL 摘录 + 作业手册）。
 推理模式 `V2O_LLM_REASONING`：none（默认；A/B 实测快 3.4 倍、0 失控、内容量持平）/ retry（首次带推理、重试关推理）/ high；关推理用 `reasoning_effort: "none"`。改阶梯后跑 `python3 tests/test_ladder.py`（假网关 + 假 claude，需能绑定本地端口）。
 在终端里运行时逐阶段显示进度（hy4 流式 token 数、质检、修订、校验写入）；`~/.local/share/v2o/venv` 装了 rich 就原地刷新，否则纯文本；定时任务只写日志。
 改提示词或阈值后用 `scripts/v2o_bench.py <输出目录> <缓存id>…` 拿缓存字幕回归对比（只调 hy4，写临时 vault）。

@@ -19,6 +19,7 @@
                      偶发推理失控会一直写到上限，设 32000 让失控更快结束并重试）
   V2O_LLM_FIX_ROUNDS finalize 修错轮数，默认 2
   V2O_LLM_TRIM      1=启用修订轮（默认），0=关闭
+  V2O_LLM_PROMPT    任务说明：slim=无工具专用精简版 references/prompt-llm.md（默认）；full=SKILL 第 3–5 步 + 作业手册
   V2O_LLM_REASONING 推理模式：none=全部关推理（默认）；retry=首次起草带推理、重试关推理；high=全部带推理
                      关推理用请求参数 reasoning_effort="none"（本网关实测有效；"no_think" 会 400）
 每一版草稿都另存到 <工作目录>/drafts/，不会被下一次运行覆盖。
@@ -36,6 +37,7 @@ MODEL = os.environ.get("V2O_LLM_MODEL", "tencent/hy4-flash:free")
 MAX_TOKENS = int(os.environ.get("V2O_LLM_MAX_TOKENS", "32000"))
 FIX_ROUNDS = int(os.environ.get("V2O_LLM_FIX_ROUNDS", "2"))
 TRIM = os.environ.get("V2O_LLM_TRIM", "1") != "0"
+PROMPT = os.environ.get("V2O_LLM_PROMPT", "slim")  # slim=references/prompt-llm.md（默认）；full=SKILL 摘录+作业手册
 REASONING = os.environ.get("V2O_LLM_REASONING", "none")  # A/B（30 次实跑）：none 快 3.4 倍、0 失控、内容量持平
 
 
@@ -156,15 +158,19 @@ def vault_hits(ctx):
 
 
 def build_card(W, ctx):
+    tr = open(f"{W}/transcript.md", encoding="utf-8").read()
+    tail = (f"【vault 双链检索结果】\n{vault_hits(ctx)}\n\n"
+            f"【ctx.json】\n{json.dumps(ctx, ensure_ascii=False, indent=1)}\n\n【transcript.md】\n{tr}\n")
+    if PROMPT == "slim":  # 无工具单次调用专用的精简说明（references/prompt-llm.md）
+        guide = open(f"{SKILL}/references/prompt-llm.md", encoding="utf-8").read()
+        return f"{guide}\n\n{PROTO}\n\n{tail}"
     skill = open(f"{SKILL}/SKILL.md", encoding="utf-8").read()
     a, b = skill.find("## 3. 两遍提炼"), skill.find("## 6. 校验并写入")
     s3 = skill[a:b] if 0 <= a < b else skill  # 标题改了也不报错，退回整份 SKILL
     play = open(f"{SKILL}/references/playbook-agent.md", encoding="utf-8").read()
-    tr = open(f"{W}/transcript.md", encoding="utf-8").read()
     return (f"【任务】处理 v2o 工作目录 {W} 的视频，产出 note.md 和 canvas_spec.json 的完整内容。\n"
             f"主控会把你的输出原样写入文件并运行 v2o_finalize.py 校验，规则见手册第 7 节。\n\n{PROTO}\n\n"
-            f"【SKILL 第 3–5 步原文】\n{s3}\n\n【作业手册】\n{play}\n\n【vault 双链检索结果】\n{vault_hits(ctx)}\n\n"
-            f"【ctx.json】\n{json.dumps(ctx, ensure_ascii=False, indent=1)}\n\n【transcript.md】\n{tr}\n")
+            f"【SKILL 第 3–5 步原文】\n{s3}\n\n【作业手册】\n{play}\n\n{tail}")
 
 
 def write(W, note, cj):
