@@ -111,6 +111,10 @@ process_one() {  # $1=url $2=focus $3=来源  → 成功时 echo 笔记名
     local tty=""; [ -t 2 ] && tty=/dev/tty   # 在终端里运行才显示逐阶段进度；定时任务只写日志
     V2O_TTY="$tty" "$V2O_VENV_PY" "$SKILL/scripts/v2o_llm.py" "$W" >>"$LOG" 2>&1; local lrc=$?
     if [ -f "$W/duplicate.txt" ]; then report_dup "$(cat "$W/duplicate.txt")"; return 0; fi
+    if [ "${lrc}" -eq 7 ]; then  # 配置错误（缺 key / 鉴权失败）：回退 Claude 也只会每条都烧额度，整批停
+      FAIL_WHY="hy4 网关配置错误（缺 key 或鉴权失败，详情见 ${W}/llm_log.json），已暂停；修好 ~/.config/v2o/llm.key 后重跑"
+      say "⏸ ${FAIL_WHY}"; echo "$FAIL_WHY" >"$V2O_CACHE/.why"; return 7
+    fi
     if [ "${lrc}" -eq 6 ] && [ "${V2O_GATEWAY_DOWN}" != claude ]; then
       FAIL_WHY="网关不可用（${V2O_LLM_BASE:-http://127.0.0.1:3002/v1}），已暂停；启动网关后重跑，或设 V2O_GATEWAY_DOWN=claude 改用 Claude"
       say "⏸ ${FAIL_WHY}"; echo "$FAIL_WHY" >"$V2O_CACHE/.why"; return 7
@@ -181,7 +185,7 @@ run_list() {  # stdin: "url\t来源\tfocus" 行；$1=inbox|direct
     fi
     name="$(process_one "$url" "$focus" "${origin:-}" </dev/null)"; local prc=$?
     if [ $prc -eq 7 ]; then  # 网关不可用：不记失败次数，本条和后面的都留在收件箱，整批停下
-      summary+="⏸ 网关不可用，已暂停：$url 及之后的条目留在收件箱"$'\n'; bad=$((bad+1)); break
+      summary+="⏸ $(cat "$V2O_CACHE/.why" 2>/dev/null || echo 已暂停)：$url 及之后的条目留在收件箱"$'\n'; bad=$((bad+1)); break
     fi
     if [ $prc -eq 0 ]; then
       case "$name" in

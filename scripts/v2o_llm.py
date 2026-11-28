@@ -4,7 +4,11 @@
 用法: v2o_llm.py <工作目录>
 读取: ctx.json, transcript.md（v2o_fetch.py 产出）
 写入: note.md, canvas_spec.json, llm_log.json；通过后由 v2o_finalize.py 写入 vault
-退出码: 0 成功 / 5 重复（不写入） / 6 网关不可用（起草调用失败，没有任何稿子） / 1 失败（调用方应回退 Claude）
+退出码: 0 成功 / 5 重复（不写入）
+        6 网关不可用（连不上 / 5xx / 限流；没有稿子，调用方应暂停）
+        7 配置错误（缺 key、鉴权失败；整批停，不回退 Claude）
+        1 没有稿子（两次起草都没按协议输出）
+        2 有稿子但没过 finalize（调用方可让 Claude 修稿）
 
 配置（环境变量，可写进 ~/.config/v2o/config.sh）：
   V2O_LLM_BASE      默认 http://127.0.0.1:3002/v1（new-api 网关）
@@ -15,9 +19,11 @@
                      偶发推理失控会一直写到上限，设 32000 让失控更快结束并重试）
   V2O_LLM_FIX_ROUNDS finalize 修错轮数，默认 2
   V2O_LLM_TRIM      1=启用修订轮（默认），0=关闭
+  V2O_LLM_REASONING 推理模式：retry=首次起草带推理、重试关推理（默认）；none=全部关推理；high=全部带推理
+                     关推理用请求参数 reasoning_effort="none"（本网关实测有效；"no_think" 会 400）
 每一版草稿都另存到 <工作目录>/drafts/，不会被下一次运行覆盖。
 """
-import json, os, re, shutil, subprocess, sys, time, urllib.request
+import json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.dirname(HERE)
@@ -30,6 +36,11 @@ MODEL = os.environ.get("V2O_LLM_MODEL", "tencent/hy4-flash:free")
 MAX_TOKENS = int(os.environ.get("V2O_LLM_MAX_TOKENS", "32000"))
 FIX_ROUNDS = int(os.environ.get("V2O_LLM_FIX_ROUNDS", "2"))
 TRIM = os.environ.get("V2O_LLM_TRIM", "1") != "0"
+REASONING = os.environ.get("V2O_LLM_REASONING", "retry")
+
+
+class ConfigError(Exception):
+    """缺 key 或鉴权失败：重试和回退都没用，要人来修配置。"""
 VAULT = os.path.expanduser(os.environ.get("V2O_VAULT", ""))
 
 SYSTEM = """你是 v2o 提炼员。任务：把视频字幕提炼成中文 Obsidian 知识笔记和 Canvas 结构。
@@ -63,16 +74,18 @@ def api_key():
     env = os.path.expanduser("~/Documents/Project/VCPToolBox/config.env")
     m = re.search(r"^API_Key=(.*)$", open(env).read(), re.M) if os.path.exists(env) else None
     if not m:
-        raise SystemExit("v2o_llm: 找不到网关 key（V2O_LLM_KEY / V2O_LLM_KEY_FILE / VCPToolBox config.env）")
+        raise ConfigError("找不到网关 key（V2O_LLM_KEY / V2O_LLM_KEY_FILE / ~/.config/v2o/llm.key）")
     return m[1].strip().strip('"')
 
 
-def chat(messages, log, st=None):
+def chat(messages, log, st=None, think=True):
     """流式调用：st 是 v2o_ui 的阶段句柄，用来实时显示已生成的 token 数。V2O_LLM_STREAM=0 关闭流式。"""
     stream = os.environ.get("V2O_LLM_STREAM", "1") != "0"
     payload = {"model": MODEL, "messages": messages, "max_tokens": MAX_TOKENS, "temperature": 0.3, "stream": stream}
     if stream:
         payload["stream_options"] = {"include_usage": True}
+    if not think:
+        payload["reasoning_effort"] = "none"
     req = urllib.request.Request(f"{BASE}/chat/completions", data=json.dumps(payload).encode(), method="POST",
                                  headers={"Content-Type": "application/json",
                                           "Authorization": "Bearer " + api_key()})
@@ -107,7 +120,8 @@ def chat(messages, log, st=None):
             finish = ch.get("finish_reason") or finish
         if st is not None:  # 每个 chunk 大约一个 token，只作进度参考；准确数以 usage 为准
             st.detail = f"推理 {think:,} · 正文 {len(parts):,} chunks"
-    log.append({"elapsed_s": round(time.time() - t, 1), "finish_reason": finish, "usage": usage, "model": model})
+    log.append({"elapsed_s": round(time.time() - t, 1), "finish_reason": finish, "usage": usage, "model": model,
+                "think": think})
     return "".join(parts)
 
 
@@ -143,7 +157,8 @@ def vault_hits(ctx):
 
 def build_card(W, ctx):
     skill = open(f"{SKILL}/SKILL.md", encoding="utf-8").read()
-    s3 = skill[skill.index("## 3. 两遍提炼"):skill.index("## 6. 校验并写入")]
+    a, b = skill.find("## 3. 两遍提炼"), skill.find("## 6. 校验并写入")
+    s3 = skill[a:b] if 0 <= a < b else skill  # 标题改了也不报错，退回整份 SKILL
     play = open(f"{SKILL}/references/playbook-agent.md", encoding="utf-8").read()
     tr = open(f"{W}/transcript.md", encoding="utf-8").read()
     return (f"【任务】处理 v2o 工作目录 {W} 的视频，产出 note.md 和 canvas_spec.json 的完整内容。\n"
@@ -202,7 +217,7 @@ def main():
     for f in ("result.json", "duplicate.txt"):
         if os.path.exists(f"{W}/{f}"):
             os.remove(f"{W}/{f}")
-    log = {"model": MODEL, "calls": [], "steps": []}
+    log = {"model": MODEL, "reasoning": REASONING, "calls": [], "steps": []}
     stamp = time.strftime("%Y%m%d-%H%M%S")
     os.makedirs(f"{W}/drafts", exist_ok=True)
 
@@ -222,18 +237,33 @@ def main():
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": build_card(W, ctx)}]
     note = cj = None
     for attempt in range(2):  # hy4 偶尔推理失控、耗尽 max_tokens 却没有正文：免费模型，重试一次
+        think = REASONING == "high" or (REASONING == "retry" and attempt == 0)
+        label = "hy4 起草" + (f"（重试 {attempt}）" if attempt else "") + ("" if think else "·关推理")
+        out = ""
         try:
-            with ui.stage("hy4 起草" + (f"（重试 {attempt}）" if attempt else "")) as st:
+            with ui.stage(label) as st:
                 try:
-                    out = chat(msgs, log["calls"], st)
+                    out = chat(msgs, log["calls"], st, think=think)
                 except Exception as e:
-                    st.fail = f"网关调用失败：{e}"
+                    st.fail = f"调用失败：{e}"
                     raise
                 st.done = tokens(log["calls"])
                 if "===NOTE_MD_END===" not in out:
                     st.fail = f"没有按协议输出（finish={log['calls'][-1]['finish_reason']}，{tokens(log['calls'])}）"
-        except Exception as e:  # 连不上、鉴权失败、5xx 都算网关不可用：交给 bin/v2o 决定暂停还是回退
-            log["steps"].append(f"draft 调用失败: {e}"); save_log(); print(f"v2o_llm: 网关不可用 {e}", file=sys.stderr); sys.exit(6)
+        except ConfigError as e:
+            log["steps"].append(f"配置错误: {e}"); save_log(); print(f"v2o_llm: 配置错误 {e}", file=sys.stderr); sys.exit(7)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                log["steps"].append(f"鉴权失败: {e}"); save_log(); print(f"v2o_llm: 配置错误（鉴权失败）{e}", file=sys.stderr); sys.exit(7)
+            if e.code >= 500 or e.code == 429:
+                log["steps"].append(f"网关不可用: {e}"); save_log(); print(f"v2o_llm: 网关不可用 {e}", file=sys.stderr); sys.exit(6)
+            log["steps"].append({"draft_retry": attempt + 1, "error": str(e)})  # 400 等：换个推理模式再试一次
+            continue
+        except urllib.error.URLError as e:  # 连不上：网关不可用
+            log["steps"].append(f"网关不可用: {e}"); save_log(); print(f"v2o_llm: 网关不可用 {e}", file=sys.stderr); sys.exit(6)
+        except Exception as e:  # 流到一半断线、读超时等：当作这次起草失败，重试
+            log["steps"].append({"draft_retry": attempt + 1, "error": f"{type(e).__name__}: {e}"})
+            continue
         note, cj = parse(out)
         if note and cj:
             break
@@ -257,7 +287,7 @@ def main():
                      {"role": "user", "content": revise_prompt(issues, stats, note, cj)}]
         with ui.stage("hy4 修订") as st:
             try:
-                n2, c2 = parse(chat(edit_msgs, log["calls"], st))
+                n2, c2 = parse(chat(edit_msgs, log["calls"], st, think=REASONING != "none"))
             except Exception as e:
                 n2 = c2 = None; log["steps"].append(f"revise 调用失败: {e}"); st.fail = str(e)
             if n2 and c2:
@@ -298,7 +328,7 @@ def main():
                 f"{PROTO}\n\n【当前 note.md】\n{note}\n\n【当前 canvas_spec.json】\n{cj}"}]
         try:
             with ui.stage(f"hy4 修错第 {rnd + 1} 轮") as st:
-                n3, c3 = parse(chat(fix, log["calls"], st))
+                n3, c3 = parse(chat(fix, log["calls"], st, think=REASONING != "none"))
                 st.done = tokens(log["calls"])
         except Exception as e:
             log["steps"].append(f"fix 调用失败: {e}"); break
@@ -309,7 +339,7 @@ def main():
         snap(f"fix{rnd + 1}")
     save_log()
     print("v2o_llm: finalize 未通过，交给 Claude 兜底", file=sys.stderr)
-    sys.exit(1)
+    sys.exit(2)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@
       <输出目录>/bench.json 和 bench.md（对比表）
 引擎参数沿用 v2o_llm.py 的环境变量（V2O_LLM_MODEL 等），改提示词或阈值后重跑即可对比。
 """
-import json, os, shutil, subprocess, sys, time
+import hashlib, json, os, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -38,6 +38,9 @@ def run_one(out, cid):
     row["calls"] = len(log["calls"])
     row["finish"] = [c.get("finish_reason") for c in log["calls"]]
     row["completion_tokens"] = [(c.get("usage") or {}).get("completion_tokens") for c in log["calls"]]
+    row["reasoning_tokens"] = [((c.get("usage") or {}).get("completion_tokens_details") or {}).get("reasoning_tokens")
+                               for c in log["calls"]]
+    row["reasoning_mode"] = log.get("reasoning", "")
     draft = next((s for s in log["steps"] if isinstance(s, dict) and "draft_lint" in s), None)
     row["draft_issues"] = len(draft["draft_lint"]) if draft else None
     rev = next((s for s in log["steps"] if isinstance(s, dict) and "revise" in s), None)
@@ -56,7 +59,7 @@ def run_one(out, cid):
 
 
 COLS = [("id", "视频"), ("duration", "时长"), ("transcript_chars", "字幕字数"), ("rc", "rc"), ("secs", "秒"),
-        ("calls", "调用"), ("finish", "结束原因"), ("points", "知识点"), ("body_chars", "正文字数"),
+        ("calls", "调用"), ("finish", "结束原因"), ("reasoning_tokens", "推理 tokens"), ("points", "知识点"), ("body_chars", "正文字数"),
         ("supplement", "补充"), ("boilerplate", "套话"), ("dup", "重复句"), ("coverage", "时段覆盖"),
         ("ground", "锚定问题"), ("draft_issues", "初稿问题"), ("revise", "修订"), ("fin_rounds", "finalize 轮")]
 
@@ -75,8 +78,13 @@ def main():
     os.makedirs(os.path.join(out, "vault"), exist_ok=True)
     with ThreadPoolExecutor(jobs) as ex:
         rows = list(ex.map(lambda c: run_one(out, c), ids))
-    json.dump(rows, open(os.path.join(out, "bench.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    md = ["| " + " | ".join(h for _, h in COLS) + " |", "|" + "---|" * len(COLS)]
+    import v2o_lint
+    lint_ver = {"sha1": hashlib.sha1(open(os.path.join(HERE, "v2o_lint.py"), "rb").read()).hexdigest()[:10],
+                "limits": v2o_lint.LIMITS, "reasoning": os.environ.get("V2O_LLM_REASONING", "retry")}
+    json.dump({"lint": lint_ver, "rows": rows}, open(os.path.join(out, "bench.json"), "w", encoding="utf-8"),
+              ensure_ascii=False, indent=1)
+    md = [f"lint {lint_ver['sha1']} · 推理模式 {lint_ver['reasoning']} · 阈值 {json.dumps(lint_ver['limits'], ensure_ascii=False)}\n",
+          "| " + " | ".join(h for _, h in COLS) + " |", "|" + "---|" * len(COLS)]
     md += ["| " + " | ".join(str(r.get(k, "")) for k, _ in COLS) + " |" for r in rows]
     for r in rows:
         if r.get("final_issues") or r.get("stderr"):
