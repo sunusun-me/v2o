@@ -120,17 +120,53 @@ def build_transcript(lines, chapters, duration, step=60):
     return "\n".join(out).strip() + "\n"
 
 
+def cookie_credential():
+    """从 V2O_COOKIES_FILE（Netscape 格式）取 B 站登录 cookie，拼成 bili-cli 的 credential；没有 SESSDATA 返回 None。"""
+    p = os.path.expanduser(os.environ.get("V2O_COOKIES_FILE") or "~/.config/v2o/cookies.txt")
+    want = {"SESSDATA": "sessdata", "bili_jct": "bili_jct", "buvid3": "buvid3", "buvid4": "buvid4",
+            "DedeUserID": "dedeuserid"}
+    cred = {v: "" for v in want.values()}
+    try:
+        for line in open(p, encoding="utf-8", errors="ignore"):
+            t = line.rstrip("\n").split("\t")
+            if len(t) >= 7 and "bilibili.com" in t[0] and t[5] in want:
+                cred[want[t[5]]] = t[6]
+    except OSError:
+        return None
+    if not cred["sessdata"]:
+        return None
+    import time
+    cred["saved_at"] = time.time()  # 不带 saved_at 会被 bili-cli 当作过期，转去读本机浏览器 cookie
+    return cred
+
+
 def ar_bili(bvid, subtitle=False):
-    """调用 Agent Reach 安装的 bili-cli，返回其 data 字段；没装、失败或超时返回 None。"""
+    """调用 Agent Reach 安装的 bili-cli，返回其 data 字段；没装、失败或超时返回 None。
+    登录态优先用 Agent Reach 自己的；它没登录（扫码可能存下空凭证）就用 v2o cookies.txt 临时造一份，用完即删。"""
     if not os.access(AR_BILI, os.X_OK):
         return None
     cmd = [AR_BILI, "video", bvid, "--json"] + (["--subtitle"] if subtitle else [])
+    home, tmp = AR_HOME, None
+    if subtitle and not ar_logged_in():
+        cred = cookie_credential()
+        if cred:
+            import tempfile
+            tmp = tempfile.mkdtemp(prefix="v2o-bili-")
+            os.makedirs(f"{tmp}/.bilibili-cli", mode=0o700)
+            fd = os.open(f"{tmp}/.bilibili-cli/credential.json", os.O_WRONLY | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(cred, f)
+            home = tmp
+            log("Agent Reach 未登录，借用 v2o cookies.txt 的 B 站登录")
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=180,
-                           env=dict(os.environ, HOME=AR_HOME, USERPROFILE=AR_HOME))
+                           env=dict(os.environ, HOME=home, USERPROFILE=home))
         d = json.loads(r.stdout[r.stdout.index("{"):])
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
     if not d.get("ok"):
         log("Agent Reach bili-cli:", (d.get("error") or {}).get("message", "失败"))
         return None
@@ -161,7 +197,7 @@ def ar_bili_srt(bvid, work):
     sub = (ar_bili(bvid, subtitle=True) or {}).get("subtitle") or {}
     items = [i for i in sub.get("items") or [] if (i.get("content") or "").strip()]
     if not items:
-        log("Agent Reach 也没取到字幕" + ("" if ar_logged_in() else
+        log("Agent Reach 也没取到字幕" + ("" if ar_logged_in() or cookie_credential() else
                                      "（未登录或登录没完成：运行 agent-reach login bilibili，扫码后在手机上点「确认登录」）"))
         return None
 
