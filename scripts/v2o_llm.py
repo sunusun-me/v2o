@@ -19,7 +19,7 @@
                      偶发推理失控会一直写到上限，设 32000 让失控更快结束并重试）
   V2O_LLM_FIX_ROUNDS finalize 修错轮数，默认 2
   V2O_LLM_TRIM      1=启用修订轮（默认），0=关闭
-  V2O_LLM_REASONING 推理模式：retry=首次起草带推理、重试关推理（默认）；none=全部关推理；high=全部带推理
+  V2O_LLM_REASONING 推理模式：none=全部关推理（默认）；retry=首次起草带推理、重试关推理；high=全部带推理
                      关推理用请求参数 reasoning_effort="none"（本网关实测有效；"no_think" 会 400）
 每一版草稿都另存到 <工作目录>/drafts/，不会被下一次运行覆盖。
 """
@@ -36,7 +36,7 @@ MODEL = os.environ.get("V2O_LLM_MODEL", "tencent/hy4-flash:free")
 MAX_TOKENS = int(os.environ.get("V2O_LLM_MAX_TOKENS", "32000"))
 FIX_ROUNDS = int(os.environ.get("V2O_LLM_FIX_ROUNDS", "2"))
 TRIM = os.environ.get("V2O_LLM_TRIM", "1") != "0"
-REASONING = os.environ.get("V2O_LLM_REASONING", "retry")
+REASONING = os.environ.get("V2O_LLM_REASONING", "none")  # A/B（30 次实跑）：none 快 3.4 倍、0 失控、内容量持平
 
 
 class ConfigError(Exception):

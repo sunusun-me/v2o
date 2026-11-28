@@ -116,12 +116,13 @@ class Ladder(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr[-500:])
         self.assertEqual(claude, [])
         self.assertEqual(len(notes), 1)
-        self.assertNotIn("reasoning_effort", gw.requests[0])  # 默认 retry 模式：首次起草带推理
+        self.assertEqual(gw.requests[0].get("reasoning_effort"), "none")  # 默认关推理
 
     def test_runaway_then_ok_retries_without_reasoning(self):
-        gw, p, claude, notes = self.scenario(["runaway", "ok"])
+        gw, p, claude, notes = self.scenario(["runaway", "ok"], extra_env={"V2O_LLM_REASONING": "retry"})
         self.assertEqual(p.returncode, 0, p.stderr[-500:])
         self.assertEqual(claude, [])
+        self.assertNotIn("reasoning_effort", gw.requests[0])  # retry 模式：首次带推理
         self.assertEqual(gw.requests[1].get("reasoning_effort"), "none")
 
     def test_runaway_twice_goes_to_opus_only_after_free_retry(self):
