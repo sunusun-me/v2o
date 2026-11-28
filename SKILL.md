@@ -37,6 +37,8 @@ W=$(python3 $SKILL/scripts/v2o_fetch.py "<URL>" --focus "<用户关心的角度�
 
 > **Bilibili 特有**：2026-10 起新页面不再提供 `window.__INITIAL_STATE__`，`yt-dlp` 即使最新版也可能解析失败。curl/ffmpeg 直接下 CDN 会收到 403，浏览器里的 `fetch`/`XHR` 也无法跨域导出流；此时必须用户手动提供本地媒体文件。
 
+> **B 站备用来源（Agent Reach）**：`v2o_fetch.py` 在 yt-dlp 取不到 B 站元数据或字幕时，自动改用 Agent Reach 自带的 bili-cli（`~/.agent-reach/tools/bili-cli`，沿用它的登录态），顺序是 yt-dlp 字幕 → Agent Reach 字幕 → 本地 ASR。字幕需要登录：让用户自己运行 `agent-reach login bilibili` 扫码，不要代为登录。YouTube 不走这条路（Agent Reach 底层同样是 yt-dlp，限流一起限）。
+
 ## 1.2 去重
 `v2o` 的直接处理、`add`、`inbox` 和 GitHub 仓库链接都会在抓取前查重，查重范围是 `V2O_DEDUPE_DIR`（未设置时用 `V2O_VAULT`）。视频按链接和原标题比对，仓库只按链接比对；`v2o_finalize.py` 写入前再按笔记标题查一次。命中时提示重复并跳过，不写入；finalize 以退出码 5 结束，这不是校验错误，不要改标题重试。
 在对话里处理时，抓取前先运行 `python3 $SKILL/scripts/v2o_dedupe.py "<URL>" "${V2O_DEDUPE_DIR:-$V2O_VAULT}"`：有输出就告诉用户已有哪篇笔记，并跳过该链接。用户明确要重做时用 `v2o --force`，或给 finalize 设 `V2O_FORCE=1`，结果另存为 ` (2)`。

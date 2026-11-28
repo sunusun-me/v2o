@@ -4,6 +4,9 @@
 用法: v2o_fetch.py <URL> [--focus "我关心的角度"]
 输出: 打印工作目录路径（stdout 最后一行）。已缓存则直接复用，不重新下载。
 退出码: 0 成功 / 2 参数错误 / 3 无字幕且无法转写 / 4 下载失败
+
+B 站备用来源：yt-dlp 取不到元数据或字幕时，改用 Agent Reach 自带的 bili-cli（沿用它的登录态，
+需先运行一次 `agent-reach login bilibili` 扫码）。顺序：yt-dlp 字幕 → Agent Reach 字幕 → 本地 ASR。
 """
 import argparse, glob, html, json, os, re, shutil, subprocess, sys, urllib.parse
 from datetime import date
@@ -12,6 +15,10 @@ from v2o_dedupe import cookie_args
 
 CACHE = os.path.expanduser(os.environ.get("V2O_CACHE", "~/.cache/v2o"))
 MANUAL_PRI = ["zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "en", "en-US", "en-GB"]
+
+
+AR_BILI = os.path.expanduser(os.environ.get("V2O_AR_BILI", "~/.agent-reach/tools/bili-cli/venv/bin/bili"))
+AR_HOME = os.path.expanduser(os.environ.get("V2O_AR_BILI_HOME", "~/.agent-reach/sessions/bili-cli"))
 
 
 def log(*a):
@@ -113,6 +120,53 @@ def build_transcript(lines, chapters, duration, step=60):
     return "\n".join(out).strip() + "\n"
 
 
+def ar_bili(bvid, subtitle=False):
+    """调用 Agent Reach 安装的 bili-cli，返回其 data 字段；没装、失败或超时返回 None。"""
+    if not os.access(AR_BILI, os.X_OK):
+        return None
+    cmd = [AR_BILI, "video", bvid, "--json"] + (["--subtitle"] if subtitle else [])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180,
+                           env=dict(os.environ, HOME=AR_HOME, USERPROFILE=AR_HOME))
+        d = json.loads(r.stdout[r.stdout.index("{"):])
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if not d.get("ok"):
+        log("Agent Reach bili-cli:", (d.get("error") or {}).get("message", "失败"))
+        return None
+    return d.get("data") or {}
+
+
+def ar_bili_meta(bvid, url):
+    v = (ar_bili(bvid) or {}).get("video")
+    if not v:
+        return None
+    log("元数据来自 Agent Reach（yt-dlp 失败）")
+    return {"id": v.get("bvid") or bvid, "title": v.get("title"), "uploader": (v.get("owner") or {}).get("name"),
+            "duration": v.get("duration_seconds") or 0, "description": v.get("description") or "",
+            "webpage_url": v.get("url") or url, "extractor": "BiliBili", "v2o_source": "agent-reach"}
+
+
+def ar_bili_srt(bvid, work):
+    """用 Agent Reach 取 B 站字幕（带时间轴），写成 srt；取不到返回 None。"""
+    sub = (ar_bili(bvid, subtitle=True) or {}).get("subtitle") or {}
+    items = [i for i in sub.get("items") or [] if (i.get("content") or "").strip()]
+    if not items:
+        log("Agent Reach 也没取到字幕" + ("（未登录：运行 agent-reach login bilibili 扫码）"
+                                     if not os.path.exists(f"{AR_HOME}/.bilibili-cli/credential.json") else ""))
+        return None
+
+    def t(x):
+        ms = int(round(float(x) * 1000))
+        return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+    path = f"{work}/sub.agent-reach.srt"
+    with open(path, "w", encoding="utf-8") as f:
+        for n, i in enumerate(items, 1):
+            f.write(f"{n}\n{t(i.get('from', 0))} --> {t(i.get('to', 0))}\n{i['content'].strip()}\n\n")
+    log(f"字幕来自 Agent Reach：{len(items)} 条")
+    return path
+
+
 def ts_link_base(url, extractor):
     p = urllib.parse.urlparse(url)
     q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query) if k not in ("t", "start")]
@@ -166,22 +220,36 @@ def main():
     work = os.path.join(CACHE, vid)
     os.makedirs(work, exist_ok=True)
     meta_p = f"{work}/meta.json"
+    bm = re.match(r"bilibili-(BV\w{10})$", vid)  # 分 P 视频不走备用来源（bili-cli 只取第一 P 字幕）
+    bvid = bm[1] if bm else None
 
     if a.refresh or not os.path.exists(f"{work}/transcript.md"):
         if a.refresh or not os.path.exists(meta_p) or os.path.getsize(meta_p) == 0:
-            raw = ytdlp(["--skip-download", "--dump-single-json", a.url]).stdout  # 失败会直接退出，不留空缓存
-            json.loads(raw)
+            r = ytdlp(["--skip-download", "--dump-single-json", a.url], check=False)
+            if r.returncode == 0:
+                raw = r.stdout
+                json.loads(raw)
+            else:  # B 站新页面常让 yt-dlp 解析失败：改用 Agent Reach 取元数据
+                log(r.stderr.strip()[-400:])
+                m = bvid and ar_bili_meta(bvid, a.url)
+                if not m:
+                    sys.exit(4)  # 不留空缓存
+                raw = json.dumps(m, ensure_ascii=False)
             open(meta_p, "w").write(raw)
         meta = json.load(open(meta_p))
         lang, kind = pick_lang(meta)
         srt = None
-        if lang:
+        if lang and meta.get("v2o_source") != "agent-reach":
             log(f"字幕: {lang} ({'人工' if kind == 'manual' else '自动'})")
             flag = "--write-subs" if kind == "manual" else "--write-auto-subs"
             ytdlp(["--skip-download", flag, "--sub-langs", lang, "--convert-subs", "srt",
                    "-o", f"{work}/sub.%(ext)s", a.url])
             found = glob.glob(f"{work}/sub*.srt")
             srt = found[0] if found else None
+        if not srt and bvid:
+            srt = ar_bili_srt(bvid, work)
+            if srt:
+                kind, lang = "agent-reach", "zh"
         if not srt:
             srt = transcribe_audio(a.url, work)
             kind, lang = "asr", "auto"
