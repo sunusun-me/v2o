@@ -6,12 +6,19 @@
 #                              github.com 链接 → 源码解读：总览 + 模块笔记互链 + 架构 Canvas
 #   v2o add ['<URL>'] [关注点] 丢进收件箱；不写链接就取剪贴板
 #   v2o inbox                  处理收件箱里所有待办
+#   v2o -s '<合集链接>'        合集追加（同 v2o series）：只把新视频放进收件箱，不调模型；再运行 v2o inbox 处理
+#                              第一次取前 10 条，之后只追加新视频；--limit N 改数量，--all 全部导入
+#   v2o -s                     检查博主名录（V2O_CREATORS）里的所有链接；链接写法见名录文件
 #   v2o status                 看收件箱待办 + 最近一次运行日志
 #   v2o log [-f]               看日志；-f 实时跟随，本轮跑完自动退出
 #   v2o fetch <URL>            只抓取/克隆（调试用，不调模型）
 #   v2o schedule on|off        开/关每日定时（默认 07:00，见 config.sh）
 #
 # 选项：--refresh 忽略缓存重新下载字幕 / 重新克隆仓库
+#       --force   标题或链接重复时仍然处理，另存为 (2)
+#       --sleep N 每处理完一条，等待 N 秒再处理下一条（防 B 站 567 限流）；也可用环境变量 V2O_SLEEP
+#       默认去重：直接处理、add、inbox 和仓库链接都查重，已有相同标题或链接时提示并跳过
+#                 查重范围是 V2O_DEDUPE_DIR，未设置时用 V2O_VAULT；合集视频只按链接查重
 set -uo pipefail
 
 SKILL="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0")")/.." && pwd)"
@@ -26,12 +33,18 @@ if [ ! -f "$V2O_INBOX" ]; then  # 改过文件名但 config 没跟上：自动�
 fi
 export V2O_CACHE="${V2O_CACHE:-$HOME/.cache/v2o}"
 export V2O_COOKIES_BROWSER="${V2O_COOKIES_BROWSER:-}"
+export V2O_COOKIES_FILE="${V2O_COOKIES_FILE:-}"
 V2O_MODEL="${V2O_MODEL:-opus}"
+V2O_SLEEP="${V2O_SLEEP:-0}"
 V2O_HOUR="${V2O_HOUR:-7}"
 V2O_MINUTE="${V2O_MINUTE:-0}"
 LOG="$HOME/Library/Logs/v2o.log"; mkdir -p "$(dirname "$LOG")" "$V2O_CACHE"
 PLIST="$HOME/Library/LaunchAgents/ai.v2o.inbox.plist"
 REFRESH=""
+DUP_MARK="（重复）"
+export V2O_FORCE="${V2O_FORCE:-}"
+export V2O_DEDUPE_DIR="${V2O_DEDUPE_DIR:-$V2O_VAULT}"
+export V2O_CREATORS="${V2O_CREATORS:-$(dirname "$V2O_INBOX")/creators.md}"
 
 say()  { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" | tee -a "$LOG" >&2; }
 notify() { command -v osascript >/dev/null && osascript -e "display notification \"$2\" with title \"$1\"" 2>/dev/null || true; }
@@ -58,11 +71,24 @@ vault：__VAULT__（只用 rg 查已有笔记做双链，不要往里写）。
 完成后运行：python3 __SKILL__/scripts/r2o_finalize.py __W__
 若报错，逐条修正 out/ 里的文件后重跑，直到退出码为 0。全部用中文。'
 
-process_one() {  # $1=url $2=focus  → 成功时 echo 笔记名
+report_dup() {  # $1="笔记<TAB>原因"
+  local note="${1%%$'\t'*}"; note="${note##*/}"; note="${note%.md}"
+  say "⚠️ 重复，已跳过：${note}（${1#*$'\t'}）。要重做请加 --force"
+  echo "$DUP_MARK$note"
+}
+
+find_dup() {  # $1=url → 命中时输出「笔记<TAB>原因」
+  [ -n "$V2O_FORCE" ] || python3 "$SKILL/scripts/v2o_dedupe.py" "$1" "$V2O_DEDUPE_DIR" 2>>"$LOG"
+}
+
+process_one() {  # $1=url $2=focus $3=来源  → 成功时 echo 笔记名
   local url="$1" focus="${2:-}" W kind=video fetch=v2o_fetch.py fin=v2o_finalize.py tmpl="$PROMPT_TMPL" need=transcript.md
   case "$url" in https://github.com/*|http://github.com/*)
     kind=repo; fetch=r2o_fetch.py; fin=r2o_finalize.py; tmpl="$REPO_PROMPT_TMPL"; need=repomap.md;; esac
   say "▶ $url ${focus:+（关注：${focus}）}"
+  export V2O_LINK_ONLY=""; [ "${3:-}" = series ] && V2O_LINK_ONLY=1
+  local dup; dup="$(find_dup "$url")"
+  if [ -n "$dup" ]; then report_dup "$dup"; return 0; fi
   W="$(python3 "$SKILL/scripts/$fetch" "$url" --focus "$focus" $REFRESH 2>>"$LOG")"
   local rc=$?; W="${W##*$'\n'}"
   if [ $rc -ne 0 ] || [ ! -f "$W/$need" ]; then
@@ -72,7 +98,7 @@ process_one() {  # $1=url $2=focus  → 成功时 echo 笔记名
       *) FAIL_WHY="抓取失败 rc=$rc";; esac
     say "✗ $FAIL_WHY"; echo "$FAIL_WHY" >"$V2O_CACHE/.why"; return 1
   fi
-  rm -f "$W/result.json"
+  rm -f "$W/result.json" "$W/duplicate.txt"
   if [ "$kind" = repo ]; then rm -rf "$W/out.prev"; [ -d "$W/out" ] && mv "$W/out" "$W/out.prev"; mkdir -p "$W/out/modules"; fi
   local prompt="${tmpl//__W__/$W}"; prompt="${prompt//__VAULT__/$V2O_VAULT}"; prompt="${prompt//__SKILL__/$SKILL}"
   ( cd "$W" && claude -p "$prompt" --model "$V2O_MODEL" --permission-mode acceptEdits \
@@ -80,6 +106,7 @@ process_one() {  # $1=url $2=focus  → 成功时 echo 笔记名
       --allowedTools "Read" "Write" "Edit" "Glob" "Grep" "Bash(rg:*)" \
                      "Bash(python3 $SKILL/scripts/$fin:*)" \
       >>"$LOG" 2>&1 )
+  if [ -f "$W/duplicate.txt" ]; then report_dup "$(cat "$W/duplicate.txt")"; return 0; fi
   if [ -f "$W/result.json" ]; then
     python3 - "$W/result.json" <<'PY'
 import json, sys
@@ -93,13 +120,19 @@ PY
   FAIL_WHY="提炼/校验未通过，见 $LOG"; say "✗ $FAIL_WHY"; echo "$FAIL_WHY" >"$V2O_CACHE/.why"; return 1
 }
 
-run_list() {  # stdin: "url\tfocus" 行；$1=inbox|direct
-  local mode="$1" ok=0 bad=0 summary="" name url focus
-  while IFS=$'\t' read -r url focus; do
+run_list() {  # stdin: "url\t来源\tfocus" 行；$1=inbox|direct
+  local mode="$1" ok=0 bad=0 same=0 summary="" name url focus origin
+  while IFS=$'\t' read -r url origin focus; do
     [ -z "$url" ] && continue
     rm -f "$V2O_CACHE/.why"
-    if name="$(process_one "$url" "$focus" </dev/null)"; then
-      ok=$((ok+1)); summary+="✓ $name"$'\n'
+    if [ "$V2O_SLEEP" != 0 ] && [ $((ok+same+bad)) -gt 0 ]; then
+      say "等待 ${V2O_SLEEP}s 再处理下一条（--sleep）"; sleep "$V2O_SLEEP"
+    fi
+    if name="$(process_one "$url" "$focus" "${origin:-}" </dev/null)"; then
+      case "$name" in
+        "$DUP_MARK"*) same=$((same+1)); name="${name#"$DUP_MARK"}"; summary+="⚠️ 重复，已跳过：$name"$'\n';;
+        *) ok=$((ok+1)); summary+="✓ $name"$'\n';;
+      esac
       [ "$mode" = inbox ] && python3 "$SKILL/scripts/v2o_inbox.py" done "$V2O_INBOX" "$url" "$name"
     else
       FAIL_WHY="$(cat "$V2O_CACHE/.why" 2>/dev/null || echo 未知错误)"
@@ -107,8 +140,8 @@ run_list() {  # stdin: "url\tfocus" 行；$1=inbox|direct
       [ "$mode" = inbox ] && python3 "$SKILL/scripts/v2o_inbox.py" fail "$V2O_INBOX" "$url" "$FAIL_WHY"
     fi
   done
-  printf '\n==== v2o 完成：成功 %d，失败 %d ====\n%s' "$ok" "$bad" "$summary" | tee -a "$LOG"
-  [ $((ok+bad)) -gt 0 ] && notify "v2o" "成功 ${ok}，失败 ${bad}"
+  printf '\n==== v2o 完成：成功 %d，重复 %d，失败 %d ====\n%s' "$ok" "$same" "$bad" "$summary" | tee -a "$LOG"
+  [ $((ok+same+bad)) -gt 0 ] && notify "v2o" "成功 ${ok}，重复 ${same}，失败 ${bad}"
   [ $bad -eq 0 ]
 }
 
@@ -122,7 +155,7 @@ schedule() {
 <plist version="1.0"><dict>
   <key>Label</key><string>ai.v2o.inbox</string>
   <key>ProgramArguments</key>
-  <array><string>/bin/zsh</string><string>-lc</string><string>"$HOME/.local/bin/v2o" inbox</string></array>
+  <array><string>/bin/zsh</string><string>-lc</string><string>"$HOME/bin/v2o" inbox</string></array>
   <key>StartCalendarInterval</key><dict><key>Hour</key><integer>$V2O_HOUR</integer><key>Minute</key><integer>$V2O_MINUTE</integer></dict>
   <key>StandardOutPath</key><string>$LOG</string>
   <key>StandardErrorPath</key><string>$LOG</string>
@@ -161,7 +194,17 @@ if [ $# -eq 0 ]; then
   echo "剪贴板里的链接："; echo "$URLS" | sed 's/^/  /'
   set -- $URLS
 fi
-ARGS=(); for a in "$@"; do [ "$a" = "--refresh" ] && REFRESH="--refresh" || ARGS+=("$a"); done
+ARGS=(); while [ $# -gt 0 ]; do
+  case "$1" in
+    --refresh) REFRESH="--refresh";;
+    --force) V2O_FORCE=1;;
+    --sleep) V2O_SLEEP="${2:?--sleep 需要秒数}"; shift;;
+    --sleep=*) V2O_SLEEP="${1#--sleep=}";;
+    *) ARGS+=("$1");;
+  esac
+  shift
+done
+case "$V2O_SLEEP" in ''|*[!0-9]*) echo "--sleep 必须是非负整数秒: $V2O_SLEEP" >&2; exit 2;; esac
 set -- ${ARGS[@]+"${ARGS[@]}"}
 [ $# -eq 0 ] && { echo "缺少链接"; exit 2; }
 
@@ -172,6 +215,9 @@ case "$1" in
             set -- "$C" "$@"
           fi
           [ -f "$V2O_INBOX" ] || python3 "$SKILL/scripts/v2o_inbox.py" list "$V2O_INBOX" >/dev/null
+          if python3 "$SKILL/scripts/v2o_inbox.py" has "$V2O_INBOX" "$1"; then echo "⚠️ 重复，收件箱里已有这个链接：$1"; exit 0; fi
+          DUP="$(find_dup "$1")"
+          if [ -n "$DUP" ]; then report_dup "$DUP" >/dev/null; exit 0; fi
           printf -- '- %s\n' "$*" | python3 -c '
 import sys;p=sys.argv[1];line=sys.stdin.read()
 t=open(p,encoding="utf-8").read();k=t.find("## 已处理")
@@ -179,11 +225,12 @@ t=t[:k]+line+"\n"+t[k:] if k>=0 else t.rstrip("\n")+"\n"+line
 open(p,"w",encoding="utf-8").write(t)' "$V2O_INBOX" && echo "已加入收件箱：$V2O_INBOX" ;;
   inbox)  lock; say "== 收件箱 $V2O_INBOX =="
           python3 "$SKILL/scripts/v2o_inbox.py" list "$V2O_INBOX" | run_list inbox ;;
-  status) echo "收件箱：$V2O_INBOX"; python3 "$SKILL/scripts/v2o_inbox.py" list "$V2O_INBOX" | sed 's/^/  待办 /'
+  status) echo "收件箱：$V2O_INBOX"; python3 "$SKILL/scripts/v2o_inbox.py" list "$V2O_INBOX" | cut -f1,3 | sed 's/^/  待办 /'
           schedule; echo "--- 最近日志 ---"; tail -n 15 "$LOG" 2>/dev/null ;;
   log)    shift; show_log "${1:-}" ;;
   fetch)  shift; case "$1" in *github.com/*) python3 "$SKILL/scripts/r2o_fetch.py" "$1" $REFRESH;; *) python3 "$SKILL/scripts/v2o_fetch.py" "$1" $REFRESH;; esac ;;
   schedule) shift; schedule "${1:-}" ;;
+  series|-s) shift; lock; python3 "$SKILL/scripts/v2o_series.py" "$V2O_INBOX" "$V2O_DEDUPE_DIR" "$@" ;;
   -h|--help|help) sed -n '2,/^set -uo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
-  *)      lock; printf '%s\t\n' "$@" | run_list direct ;;
+  *)      lock; printf '%s\t-\t\n' "$@" | run_list direct ;;
 esac

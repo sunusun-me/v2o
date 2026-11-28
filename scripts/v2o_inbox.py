@@ -5,15 +5,19 @@
     - [ ] https://youtu.be/yyy 重点看估值方法
 
 用法:
-  v2o_inbox.py list  <inbox>                 → 每行输出 "URL\\t关注点"
+  v2o_inbox.py list  <inbox>                 → 每行输出 "URL\\t来源\\t关注点"（来源是 series 或 -）
   v2o_inbox.py done  <inbox> <URL> <笔记名>  → 移到「## 已处理」并链到笔记
   v2o_inbox.py fail  <inbox> <URL> <原因>    → 原地记失败次数，满 3 次不再自动重试
+  v2o_inbox.py has   <inbox> <URL>           → 待办里已有同一链接时退出码 0，否则 1
 """
 import re, sys, os
 from datetime import date
 
+from v2o_dedupe import norm_url
+
 URL_RE = re.compile(r"https?://\S+")
 DONE_H, MAX_FAIL = "## 已处理", 3
+SERIES_MARK = "<!-- v2o:series -->"
 
 
 def read(p):
@@ -49,8 +53,10 @@ def main():
     cmd, inbox = sys.argv[1], sys.argv[2]
     lines = read(inbox)
     if cmd == "list":
-        for _, url, focus in pending(lines):
-            print(f"{url}\t{focus}")
+        for i, url, focus in pending(lines):
+            print(f"{url}\t{'series' if SERIES_MARK in lines[i] else '-'}\t{focus}")
+    elif cmd == "has":
+        sys.exit(0 if norm_url(sys.argv[3]) in [norm_url(u) for _, u, _ in pending(lines)] else 1)
     elif cmd == "done":
         url, name = sys.argv[3], sys.argv[4]
         hit = [i for i, u, _ in pending(lines) if u == url]
@@ -65,7 +71,7 @@ def main():
         url, why = sys.argv[3], " ".join(sys.argv[4:])[:80]
         for i, u, _ in pending(lines):
             if u == url:
-                l = re.sub(r"\s*<!--.*?-->", "", lines[i])
+                l = re.sub(r"\s*<!-- v2o失败.*?-->", "", lines[i])
                 m = re.search(r"v2o失败×(\d+)", lines[i])
                 n = int(m[1]) + 1 if m else 1
                 lines[i] = f"{l} <!-- v2o失败×{n}: {why} -->"

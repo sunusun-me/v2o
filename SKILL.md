@@ -27,7 +27,23 @@ description: 把视频链接（YouTube/Bilibili 等）或 GitHub 仓库链接提
 W=$(python3 $SKILL/scripts/v2o_fetch.py "<URL>" --focus "<用户关心的角度，可空>")
 ```
 最后一行输出是工作目录 `~/.cache/v2o/<站点-id>/`。命中缓存就不会重下。
-退出码 3 = 无字幕（且没装 mlx-whisper），4 = 下载失败（提示用户在 `~/.config/v2o/config.sh` 设 `V2O_COOKIES_BROWSER=chrome`）。失败就跳过该链接，继续下一个。
+退出码 3 = 无字幕（且没装 mlx_whisper），4 = 下载失败（提示用户在 `~/.config/v2o/config.sh` 设 `V2O_COOKIES_BROWSER=chrome`）。失败就跳过该链接，继续下一个。
+
+## 1.1 下载失败回退（通用）
+若 `v2o_fetch.py` 退出码 3/4，或 `yt-dlp` 报 `Unable to extract initial state`：
+1. 先跑 `export PATH="/opt/homebrew/bin:$PATH" && yt-dlp --version`；若仍报错，在 `~/.config/v2o/config.sh` 设 `V2O_COOKIES_BROWSER=chrome` 或 `safari` 后重试。
+2. 若仍失败，**不要把未成功的下载命令当完成**；直接告诉用户：需要他把音频/视频文件手动放到 `~/.cache/v2o/<站点-id>/`，文件名任意，常见做法是 `audio.m4a` 或 `video.mp4`。
+3. 用户放好文件后，跑 `python3 $SKILL/scripts/v2o_fetch.py "<URL>" --refresh` 让脚本接续 ASR/清洗；不要自己拼接 ffmpeg 命令，除非用户明确要求。
+
+> **Bilibili 特有**：2026-10 起新页面不再提供 `window.__INITIAL_STATE__`，`yt-dlp` 即使最新版也可能解析失败。curl/ffmpeg 直接下 CDN 会收到 403，浏览器里的 `fetch`/`XHR` 也无法跨域导出流；此时必须用户手动提供本地媒体文件。
+
+## 1.2 去重
+`v2o` 的直接处理、`add`、`inbox` 和 GitHub 仓库链接都会在抓取前查重，查重范围是 `V2O_DEDUPE_DIR`（未设置时用 `V2O_VAULT`）。视频按链接和原标题比对，仓库只按链接比对；`v2o_finalize.py` 写入前再按笔记标题查一次。命中时提示重复并跳过，不写入；finalize 以退出码 5 结束，这不是校验错误，不要改标题重试。
+在对话里处理时，抓取前先运行 `python3 $SKILL/scripts/v2o_dedupe.py "<URL>" "${V2O_DEDUPE_DIR:-$V2O_VAULT}"`：有输出就告诉用户已有哪篇笔记，并跳过该链接。用户明确要重做时用 `v2o --force`，或给 finalize 设 `V2O_FORCE=1`，结果另存为 ` (2)`。
+
+## 1.3 合集追加
+`v2o -s '<合集链接>'`（同 `v2o series`）列出清单，把新视频放进收件箱，不下载也不调模型；之后用 `v2o inbox` 处理。第一次取清单前 10 条并记录全部视频（`--limit N` 改数量，`--all` 全部导入），之后只追加清单里新出现的视频。不写链接时检查博主名录 `V2O_CREATORS`（默认是收件箱同目录的 `creators.md`，一行一个链接，删除即停止跟进，行首加 `#` 暂停）；写链接时成功后自动加入名录，`--limit 0` 只建基线。状态在 `~/.config/v2o/series.json`。合集视频只按链接查重，不按标题，避免把同名的不同集误判为重复。
+支持 B 站合集和系列链接、YouTube 频道 `/videos` 与播放列表。B 站 UP 主主页未登录时常被风控返回 412，需要在 `config.sh` 设置 `V2O_COOKIES_FILE`，指向含 `SESSDATA` 的 Netscape 格式文件；主页只读最新 30 条，遇 412 自动重试。cookie 失效后重新导出并覆盖该文件。
 
 ## 2. 读材料
 读 `$W/ctx.json`（标题、频道、时长、章节、`ts_link` 时间戳链接模板、`focus`）和 `$W/transcript.md`（每行 `[mm:ss] 文本`，按章节/15 分钟分块）。

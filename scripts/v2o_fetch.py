@@ -8,8 +8,9 @@
 import argparse, glob, html, json, os, re, shutil, subprocess, sys, urllib.parse
 from datetime import date
 
+from v2o_dedupe import cookie_args
+
 CACHE = os.path.expanduser(os.environ.get("V2O_CACHE", "~/.cache/v2o"))
-COOKIES = os.environ.get("V2O_COOKIES_BROWSER", "")  # 例如 chrome / safari
 MANUAL_PRI = ["zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "en", "en-US", "en-GB"]
 
 
@@ -18,9 +19,7 @@ def log(*a):
 
 
 def ytdlp(args, check=True):
-    cmd = ["yt-dlp", "--no-warnings", "--no-playlist"]
-    if COOKIES:
-        cmd += ["--cookies-from-browser", COOKIES]
+    cmd = ["yt-dlp", "--no-warnings", "--no-playlist"] + cookie_args()
     r = subprocess.run(cmd + args, capture_output=True, text=True)
     if check and r.returncode != 0:
         log(r.stderr.strip()[-800:])
@@ -143,7 +142,11 @@ def transcribe_audio(url, work):
     log("无字幕，下载音频用 mlx_whisper 本机转写（较慢）…")
     ytdlp(["-x", "--audio-format", "m4a", "-o", f"{work}/audio.%(ext)s", url])
     model = os.environ.get("V2O_WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
+    # 关闭上文依赖并过滤静音幻听，否则可能用重复的幻听文本吞掉片尾内容
     subprocess.run([exe, f"{work}/audio.m4a", "--model", model,
+                    "--condition-on-previous-text", "False",
+                    "--word-timestamps", "True",
+                    "--hallucination-silence-threshold", "2",
                     "--output-format", "srt", "--output-dir", work], check=True)
     return f"{work}/audio.srt"
 

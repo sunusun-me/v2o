@@ -5,8 +5,11 @@
 读取: <工作目录>/ctx.json, note.md, canvas_spec.json
 写入: $VAULT/<YYYY-MM-DD 中文标题>.md 和同名 .canvas（同名已存在则加 (2)，永不覆盖）
 退出码: 0 成功（stdout 打印 JSON 结果） / 1 校验失败（stderr 列出全部问题，vault 不做任何改动）
+        5 与已有笔记重复（不写入，设 V2O_FORCE=1 可强制另存）
 """
 import json, math, os, re, sys, uuid
+
+from v2o_dedupe import find_duplicate
 
 VAULT = os.path.expanduser(os.environ.get("V2O_VAULT", "~/Documents/Obsidian"))
 BAD = r'[\\/:*?"<>|#^\[\]]'
@@ -193,6 +196,15 @@ def main():
     if os.path.exists(prev) and os.path.exists(json.load(open(prev))["note"]):
         name = json.load(open(prev))["name"]  # 同一轮内重跑：更新自己刚写的文件，不再生成 (2)
     else:
+        dup = None if os.environ.get("V2O_FORCE") else find_duplicate(
+            os.environ.get("V2O_DEDUPE_DIR") or VAULT, url=ctx.get("url", ""),
+            titles=[] if os.environ.get("V2O_LINK_ONLY") else [title, ctx.get("title")])
+        if dup:
+            line = f"{dup[0]}\t{dup[1]}"
+            if not dry:
+                open(f"{work}/duplicate.txt", "w", encoding="utf-8").write(line)
+            print(f"⚠️ 重复，未写入：{dup[0]}（{dup[1]}）。这不是校验错误，不要修改标题重试，直接结束。", file=sys.stderr)
+            sys.exit(5)
         name = free_name(f"{ctx['today']} {title}")
     canvas = build_canvas(spec, f"{name}.md")
     json.loads(json.dumps(canvas))  # 自检
