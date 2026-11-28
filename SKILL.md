@@ -49,7 +49,14 @@ W=$(python3 $SKILL/scripts/v2o_fetch.py "<URL>" --focus "<用户关心的角度�
 读 `$W/ctx.json`（标题、频道、时长、章节、`ts_link` 时间戳链接模板、`focus`）和 `$W/transcript.md`（每行 `[mm:ss] 文本`，按章节/15 分钟分块）。
 transcript 很长时按 `## [..]` 分块用 offset/limit 分段读，**不要只读开头就动笔**。
 
+## 2.5 引擎（无头 `v2o` 命令）
+视频默认 `V2O_ENGINE=hy4`：`scripts/v2o_llm.py` 经 new-api 网关调 hy4 起草 → `v2o_lint.py <note> <W>` 质检三类问题：啰嗦（补充/套话/重复句/callout 超额）、遗漏（正文低于字幕字数的 40%，或某时段没有任何时间戳）、事实锚定（数字/外文词/带「·」人名在字幕里找不到，且该行没标「补充/待核实」）→ 有问题时做一轮修订（守卫：时间戳覆盖 ≥90%、知识点不减、问题数下降、过 finalize，否则保留草稿）→ finalize 修错 ≤2 轮。
+仍失败时两级兜底：先让 Claude（`V2O_REPAIR_MODEL`，默认 sonnet）只按 finalize 报错修 hy4 稿；还不行才由 `V2O_MODEL` 从字幕完整重写。`V2O_REPAIR_MODEL=off` 跳过修稿。
+每版草稿存进 `$W/drafts/`，过程记录在 `$W/llm_log.json`，`result.json` 的 `engine` 字段标明实际引擎。网关 key 放 `~/.config/v2o/llm.key`。`V2O_ENGINE=claude` 只用 Claude；仓库链接始终用 Claude。
+
 ## 3. 两遍提炼（深度来源）
+> 执行 agent（如 Hermes / hy4-flash）第一次做提炼前，先读 `references/playbook-agent.md`（逐条自检清单 + finalize 全部硬校验 + 修错表）。给人看的入门教材是 `references/tutorial-beginner.md`。
+
 **第一遍 · 结构图**（通读全部之后）：视频要解决的问题、核心论点（≤3 条）、3–7 个一级模块、关键概念清单。若 `focus` 非空，结构上向它倾斜，但不丢主线。
 
 **第二遍 · 逐块深挖**（每个模块回到对应原文重读）：每个知识点必须有

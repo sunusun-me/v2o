@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""v2o 笔记质量 lint（确定性，不调模型）
+
+用法: v2o_lint.py <note.md> [<工作目录>] [--json]
+检查三类问题，供 v2o_llm.py 的修订轮使用：
+  over   啰嗦：补充过多、套话、近似重复句、callout 超额
+  under  过短（需给工作目录）：正文字数低于字幕的一定比例、有时段没被任何时间戳引用
+  ground 事实锚定（需给工作目录）：数字、外文词、带「·」的人名在字幕里找不到，且该行没标「补充/待核实」
+退出码: 0 达标 / 1 有问题（stdout 逐条列出）
+阈值可用环境变量覆盖：V2O_LINT_SUPP_MAX 等，见 LIMITS。
+"""
+import json, os, re, sys
+
+LIMITS = {
+    "SUPP_MAX": 15,          # 「补充」出现次数上限
+    "DUP_SIM": 0.6,          # 近似重复句：字符二元组 Jaccard 阈值
+    "DUP_MAX": 2,            # 允许的近似重复句对数
+    "CALLOUT_PER_SECTION": 1,  # 每个 ### 小节内 warning / example 各自上限
+    "PHRASE_MAX": 3,         # 单个套话的出现次数上限
+    "LINE_MAX": 110,         # 单条列表项字数上限（去掉时间戳后）
+    "MIN_PER_MIN": 80,       # 正文字数下限 = 视频分钟数 × 该值（按时长算，中英文字幕一视同仁）…
+    "MIN_FLOOR": 3000,       # … 但不低于这个数
+    "MIN_CAP": 10000,        # … 也不高于这个数（长视频不要求无限长）
+    "WINDOWS": 8,            # 把视频切成多少个时段检查覆盖（每段至少 120 秒）
+}
+for k in LIMITS:
+    v = os.environ.get(f"V2O_LINT_{k}")
+    if v:
+        LIMITS[k] = type(LIMITS[k])(v)
+
+BOILER = ["不可证伪", "无法外部", "需外部", "没有可核对", "无可核对", "无法核验", "无法复核",
+          "难以复核", "未见可核对", "缺少可验证", "只来自讲述者", "来自单一叙述", "均为讲述者"]
+TS = re.compile(r"\[(\d{1,2}:\d{2}(?::\d{2})?)\](\([^)]*\))?")
+GROUND_OK = ("补充", "待核实", "推断")  # 行内有这些标记，说明作者已声明不是字幕原话
+COMMON = {"ai", "agi", "asr", "ceo", "url", "pdf", "ufo", "id", "app", "api", "vs"}  # 通用缩写不算事实
+
+
+def body_of(note):
+    return note.split("---", 2)[-1] if note.startswith("---") else note
+
+
+def sentences(text):
+    text = TS.sub("", text)
+    text = re.sub(r"[>*#|\-\[\]]", " ", text)
+    return [s.strip() for s in re.split(r"[。！？；\n]", text) if len(s.strip()) >= 15]
+
+
+def bigrams(s):
+    s = re.sub(r"\s", "", s)
+    return {s[i:i + 2] for i in range(len(s) - 1)}
+
+
+def to_sec(t):
+    s = 0
+    for x in t.split(":"):
+        s = s * 60 + int(x)
+    return s
+
+
+def hms(sec):
+    """与字幕一致的时间写法：不到 1 小时 mm:ss，否则 h:mm:ss（不能写成 151:48，模型会照抄）。"""
+    sec = int(sec)
+    h, m, x = sec // 3600, sec % 3600 // 60, sec % 60
+    return f"{h}:{m:02d}:{x:02d}" if h else f"{m:02d}:{x:02d}"
+
+
+def norm(s):
+    return re.sub(r"[\s·•・\-]", "", s).lower()
+
+
+def load_work(W):
+    """读工作目录里的字幕与时长。返回 (transcript, [(秒, 文本)], 时长秒)。"""
+    tr = open(os.path.join(W, "transcript.md"), encoding="utf-8").read()
+    lines = [(to_sec(m[1]), m[2]) for m in re.finditer(r"^\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*(.*)$", tr, re.M)]
+    dur = 0
+    try:
+        dur = int(json.load(open(os.path.join(W, "ctx.json"), encoding="utf-8")).get("duration_sec") or 0)
+    except (OSError, ValueError):
+        pass
+    return tr, lines, dur or (lines[-1][0] + 60 if lines else 0)
+
+
+def under(note, tr, lines, dur):
+    """过短检查：返回 (问题列表, 未覆盖时段 [(起, 止, 字幕原文)])。"""
+    body = body_of(note)
+    issues = []
+    chars = len(re.sub(r"\s", "", body))
+    need = int(min(LIMITS["MIN_CAP"], max(LIMITS["MIN_FLOOR"], LIMITS["MIN_PER_MIN"] * dur / 60)))
+    gaps, wins = [], []
+    if dur and lines:
+        win = max(120, dur / LIMITS["WINDOWS"])
+        used = [to_sec(m[1]) for m in TS.finditer(body)]
+        t = 0
+        while t < dur:
+            a, b = t, min(dur, t + win)
+            txt = "".join(f"[{hms(x)}] {y}\n" for x, y in lines if a <= x < b)
+            hits = sum(1 for u in used if a <= u < b)
+            if txt.strip():
+                wins.append((hits, a, b, txt))
+                if not hits:
+                    gaps.append((a, b, txt))
+            t += win
+    uncovered = len(gaps)
+    if gaps:
+        issues.append("这些时段没有任何时间戳被引用，内容可能漏掉了：" +
+                      "、".join(f"{hms(a)}–{hms(b)}" for a, b, _ in gaps))
+    if chars < need:
+        issues.append(f"正文 {chars} 字，低于下限 {need} 字（按时长每分钟 {LIMITS['MIN_PER_MIN']} 字）：补全遗漏的论点、依据和例子，不要灌水或重复。")
+        if not gaps:  # 没有空白时段：把引用最稀疏的两段原文交给修订轮，让补写有具体材料
+            gaps = [(a, b, txt) for _, a, b, txt in sorted(wins)[:2]]
+            issues[-1] += "重点补写这两段（原文附后）：" + "、".join(
+                f"{hms(a)}–{hms(b)}" for a, b, _ in gaps)
+    return issues, gaps, uncovered, len(wins)
+
+
+def ground(note, tr):
+    """事实锚定：数字、外文词、带「·」的人名必须能在字幕找到，除非该行已标补充/待核实。"""
+    trn = norm(re.sub(r"(?<=\d),(?=\d{3})", "", tr))  # 字幕常写 15,000，笔记写 15000
+    miss = []
+    for line in body_of(note).splitlines():
+        if line.startswith("#") or any(k in line for k in GROUND_OK):
+            continue
+        l = re.sub(r"\]\([^)]*\)", "]", line)
+        l = TS.sub("", l)
+        l = re.sub(r"\[\[[^\]]*\]\]|\[![a-z]+\]|`[^`]*`|https?://\S+", "", l)
+        toks = [n for n in re.findall(r"(?<![\d.])\d{2,}(?:\.\d+)?", l) if n not in trn]
+        toks += [m for m in re.findall(r"[A-Za-z][A-Za-z\-]{2,}(?: [A-Za-z][A-Za-z\-]+)*", l) if norm(m) not in trn and norm(m) not in COMMON]
+        for m in re.finditer(r"([\u4e00-\u9fff]{1,6})·([\u4e00-\u9fff]{1,6})", l):
+            h, t = m[1], m[2]  # 正则会把前后的普通汉字也吞进来，取「姓的尾部+名的头部」任一组合命中即可
+            if not any(h[-i:] + t[:j] in trn for i in range(1, min(4, len(h)) + 1) for j in range(1, min(4, len(t)) + 1)
+                       if i + j >= 3):
+                toks.append(m[0])
+        miss += [(x, line.strip()[:60]) for x in toks]
+    return miss
+
+
+def lint(note, W=None):
+    body = body_of(note)
+    issues, stats = [], {}
+    supp = body.count("补充")
+    stats["supplement"] = supp
+    if supp > LIMITS["SUPP_MAX"]:
+        issues.append(f"「补充」出现 {supp} 次，上限 {LIMITS['SUPP_MAX']}：『适用条件与局限』本身就是分析栏，"
+                      f"删掉这一栏里的「（补充）」前缀；只在引入视频以外的资料/事实核对时保留。")
+    sents = sentences(body)
+    grams = [bigrams(s) for s in sents]
+    dups = []
+    for i in range(len(sents)):
+        for j in range(i + 1, len(sents)):
+            a, b = grams[i], grams[j]
+            if a and b and len(a & b) / len(a | b) >= LIMITS["DUP_SIM"]:
+                dups.append((sents[i][:40], sents[j][:40]))
+    stats["near_dup_pairs"] = len(dups)
+    if len(dups) > LIMITS["DUP_MAX"]:
+        issues.append(f"近似重复句 {len(dups)} 对（上限 {LIMITS['DUP_MAX']}），合并或删除后者：" +
+                      "；".join(f"「{a}…」≈「{b}…」" for a, b in dups[:8]))
+    over = []
+    for sec in re.split(r"^### ", body, flags=re.M)[1:]:
+        name = sec.splitlines()[0].strip()
+        for kind in ("warning", "example"):
+            n = len(re.findall(rf"^>\s*\[!{kind}\]", sec, re.M))
+            if n > LIMITS["CALLOUT_PER_SECTION"]:
+                over.append(f"「{name}」有 {n} 个 [!{kind}]")
+    stats["callout_over"] = len(over)
+    if over:
+        issues.append("每个小节 warning/example 各最多 1 个，多的合并：" + "；".join(over))
+    phr = {p: body.count(p) for p in BOILER if body.count(p) > LIMITS["PHRASE_MAX"]}
+    stats["boilerplate"] = sum(body.count(p) for p in BOILER)
+    if phr:
+        issues.append("套话重复：" + "、".join(f"「{p}」{n} 次" for p, n in phr.items()) +
+                      f"（每个最多 {LIMITS['PHRASE_MAX']} 次）。同一判断在全文说一次即可，可集中写进 [!warning] 或方法步骤。")
+    long_lines = [l.strip()[:30] for l in body.splitlines()
+                  if l.lstrip().startswith("-") and len(TS.sub("", l).strip()) > LIMITS["LINE_MAX"]]
+    stats["long_lines"] = len(long_lines)  # 只统计：长句常是信息密度高（Opus 基准也有 9 条），不判超标
+    stats["body_chars"] = len(re.sub(r"\s", "", body))
+    stats["timestamps"] = sorted({m[1] for m in TS.finditer(body)})
+    stats["knowledge_points"] = len(re.findall(r"^- \*\*", body, re.M))
+    stats["over_n"] = len(issues)
+    stats["under_n"] = stats["ground_n"] = 0
+    stats["gaps"], stats["ground"] = [], []
+    if W:
+        tr, lines, dur = load_work(W)
+        u, gaps, unc, nwin = under(note, tr, lines, dur)
+        issues += u
+        stats["under_n"], stats["gaps"] = len(u), gaps
+        stats["coverage"] = f"{nwin - unc}/{nwin}"
+        g = ground(note, tr)
+        if g:
+            issues.append("字幕里找不到这些数字/外文词/人名，且所在行没标「补充」或「待核实」——核对字幕改正，"
+                          "或在该行注明「待核实」/「（补充）」：" + "；".join(f"「{x}」（{ln}）" for x, ln in g[:15]))
+        stats["ground_n"], stats["ground"] = len(g), g
+    return issues, stats
+
+
+if __name__ == "__main__":
+    args = [a for a in sys.argv[1:] if a != "--json"]
+    if not args:
+        print(__doc__); sys.exit(2)
+    issues, stats = lint(open(args[0], encoding="utf-8").read(), args[1] if len(args) > 1 else None)
+    if "--json" in sys.argv:
+        print(json.dumps({"issues": issues, "stats": {k: v for k, v in stats.items() if k not in ("timestamps", "gaps")}},
+                         ensure_ascii=False, indent=1))
+    else:
+        for i in issues:
+            print("-", i)
+    sys.exit(1 if issues else 0)

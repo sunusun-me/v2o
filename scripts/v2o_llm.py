@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""v2o 提炼执行器（OpenAI 兼容网关，默认 hy4-flash）：起草 → 精简 → finalize 修错
+
+用法: v2o_llm.py <工作目录>
+读取: ctx.json, transcript.md（v2o_fetch.py 产出）
+写入: note.md, canvas_spec.json, llm_log.json；通过后由 v2o_finalize.py 写入 vault
+退出码: 0 成功 / 5 重复（不写入） / 6 网关不可用（起草调用失败，没有任何稿子） / 1 失败（调用方应回退 Claude）
+
+配置（环境变量，可写进 ~/.config/v2o/config.sh）：
+  V2O_LLM_BASE      默认 http://127.0.0.1:3002/v1（new-api 网关）
+  V2O_LLM_MODEL     默认 tencent/hy4-flash:free
+  V2O_LLM_KEY       网关 key；未设时读 V2O_LLM_KEY_FILE（默认 ~/.config/v2o/llm.key），
+                    再回退到 VCPToolBox/config.env 的 API_Key
+  V2O_LLM_MAX_TOKENS 默认 32000（hy4 有隐藏推理，16000 会截断；正常起草 1.6–2.4 万，
+                     偶发推理失控会一直写到上限，设 32000 让失控更快结束并重试）
+  V2O_LLM_FIX_ROUNDS finalize 修错轮数，默认 2
+  V2O_LLM_TRIM      1=启用修订轮（默认），0=关闭
+每一版草稿都另存到 <工作目录>/drafts/，不会被下一次运行覆盖。
+"""
+import json, os, re, shutil, subprocess, sys, time, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SKILL = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+from v2o_lint import lint  # noqa: E402
+from v2o_ui import ui  # noqa: E402
+
+BASE = os.environ.get("V2O_LLM_BASE", "http://127.0.0.1:3002/v1").rstrip("/")
+MODEL = os.environ.get("V2O_LLM_MODEL", "tencent/hy4-flash:free")
+MAX_TOKENS = int(os.environ.get("V2O_LLM_MAX_TOKENS", "32000"))
+FIX_ROUNDS = int(os.environ.get("V2O_LLM_FIX_ROUNDS", "2"))
+TRIM = os.environ.get("V2O_LLM_TRIM", "1") != "0"
+VAULT = os.path.expanduser(os.environ.get("V2O_VAULT", ""))
+
+SYSTEM = """你是 v2o 提炼员。任务：把视频字幕提炼成中文 Obsidian 知识笔记和 Canvas 结构。
+你没有工具，所需材料全部在任务卡里。
+纪律：
+1 全文读完字幕再动笔；时间戳只用字幕行首出现过的 [mm:ss]，照抄，不编造。
+2 区分「视频说的」和「你的补充」。「（补充）」只用于引入视频以外的资料或事实核对结果；
+  「适用条件与局限」这一栏本身就是分析栏，不要再给它加「（补充）」前缀。全文「补充」不超过 15 处。
+3 听不清的人名、专有名词标「待核实」；你不确定的时效性事实也标「待核实」。
+4 简洁：同一个判断（如「不可证伪」「没有物证」）全文只说一次，集中写在 [!warning] 或方法步骤里，
+  不要在每个知识点重复；每个 ### 小节最多 1 个 [!warning]、1 个 [!example]，确有内容才写。
+5 不为凑格式删减真实内容，不灌水。
+6 输出格式严格按任务卡的【输出协议】，协议之外不要写任何文字。"""
+
+PROTO = """【输出协议】只输出下面两段，标记行单独成行、原样保留：
+===NOTE_MD_BEGIN===
+（note.md 全文，以 --- 开头）
+===NOTE_MD_END===
+===CANVAS_JSON_BEGIN===
+（canvas_spec.json 全文，合法 JSON）
+===CANVAS_JSON_END==="""
+
+
+def api_key():
+    k = os.environ.get("V2O_LLM_KEY", "").strip()
+    if k:
+        return k
+    f = os.path.expanduser(os.environ.get("V2O_LLM_KEY_FILE", "~/.config/v2o/llm.key"))
+    if os.path.exists(f):
+        return open(f).read().strip()
+    env = os.path.expanduser("~/Documents/Project/VCPToolBox/config.env")
+    m = re.search(r"^API_Key=(.*)$", open(env).read(), re.M) if os.path.exists(env) else None
+    if not m:
+        raise SystemExit("v2o_llm: 找不到网关 key（V2O_LLM_KEY / V2O_LLM_KEY_FILE / VCPToolBox config.env）")
+    return m[1].strip().strip('"')
+
+
+def chat(messages, log, st=None):
+    """流式调用：st 是 v2o_ui 的阶段句柄，用来实时显示已生成的 token 数。V2O_LLM_STREAM=0 关闭流式。"""
+    stream = os.environ.get("V2O_LLM_STREAM", "1") != "0"
+    payload = {"model": MODEL, "messages": messages, "max_tokens": MAX_TOKENS, "temperature": 0.3, "stream": stream}
+    if stream:
+        payload["stream_options"] = {"include_usage": True}
+    req = urllib.request.Request(f"{BASE}/chat/completions", data=json.dumps(payload).encode(), method="POST",
+                                 headers={"Content-Type": "application/json",
+                                          "Authorization": "Bearer " + api_key()})
+    t = time.time()
+    resp = urllib.request.urlopen(req, timeout=1200)
+    if not stream:
+        o = json.load(resp)
+        ch = o["choices"][0]
+        log.append({"elapsed_s": round(time.time() - t, 1), "finish_reason": ch.get("finish_reason"),
+                    "usage": o.get("usage"), "model": o.get("model")})
+        return ch["message"].get("content") or ""
+    parts, think, finish, usage, model = [], 0, None, None, None
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        try:
+            o = json.loads(data)
+        except ValueError:
+            continue
+        usage = o.get("usage") or usage
+        model = o.get("model") or model
+        for ch in o.get("choices") or []:
+            d = ch.get("delta") or {}
+            if d.get("content"):
+                parts.append(d["content"])
+            if d.get("reasoning_content") or d.get("reasoning"):
+                think += 1
+            finish = ch.get("finish_reason") or finish
+        if st is not None:  # 每个 chunk 大约一个 token，只作进度参考；准确数以 usage 为准
+            st.detail = f"推理 {think:,} · 正文 {len(parts):,} chunks"
+    log.append({"elapsed_s": round(time.time() - t, 1), "finish_reason": finish, "usage": usage, "model": model})
+    return "".join(parts)
+
+
+def tokens(log):
+    u = log[-1].get("usage") or {}
+    return f"{u.get('completion_tokens', 0):,} tokens"
+
+
+def parse(txt):
+    def grab(a, b):
+        m = re.search(re.escape(a) + r"\s*\n(.*?)\n\s*" + re.escape(b), txt, re.S)
+        return m[1].strip() if m else None
+    note = grab("===NOTE_MD_BEGIN===", "===NOTE_MD_END===")
+    cj = grab("===CANVAS_JSON_BEGIN===", "===CANVAS_JSON_END===")
+    if cj:
+        cj = re.sub(r"^```(?:json)?\s*|\s*```$", "", cj)
+    if note:
+        note = re.sub(r"^```(?:markdown|md)?\s*|\s*```$", "", note)
+    return note, cj
+
+
+def vault_hits(ctx):
+    """同频道已有笔记，供双链。只读 vault。"""
+    if not VAULT or not os.path.isdir(VAULT):
+        return "（vault 不可读，按概念名写 [[概念]] 即可）"
+    p = subprocess.run(["rg", "-l", "--glob", "*.md", "-F", f'channel: "{ctx.get("channel", "")}"', VAULT],
+                       capture_output=True, text=True)
+    names = sorted(os.path.basename(x)[:-3] for x in p.stdout.split())[-10:]
+    if not names:
+        return "（vault 里没有同频道笔记，按概念名写 [[概念]] 即可）"
+    return "可用作双链的同频道已有笔记，文件名精确如下：\n" + "\n".join(f"- {n}" for n in names)
+
+
+def build_card(W, ctx):
+    skill = open(f"{SKILL}/SKILL.md", encoding="utf-8").read()
+    s3 = skill[skill.index("## 3. 两遍提炼"):skill.index("## 6. 校验并写入")]
+    play = open(f"{SKILL}/references/playbook-agent.md", encoding="utf-8").read()
+    tr = open(f"{W}/transcript.md", encoding="utf-8").read()
+    return (f"【任务】处理 v2o 工作目录 {W} 的视频，产出 note.md 和 canvas_spec.json 的完整内容。\n"
+            f"主控会把你的输出原样写入文件并运行 v2o_finalize.py 校验，规则见手册第 7 节。\n\n{PROTO}\n\n"
+            f"【SKILL 第 3–5 步原文】\n{s3}\n\n【作业手册】\n{play}\n\n【vault 双链检索结果】\n{vault_hits(ctx)}\n\n"
+            f"【ctx.json】\n{json.dumps(ctx, ensure_ascii=False, indent=1)}\n\n【transcript.md】\n{tr}\n")
+
+
+def write(W, note, cj):
+    open(f"{W}/note.md", "w", encoding="utf-8").write(note)
+    open(f"{W}/canvas_spec.json", "w", encoding="utf-8").write(cj)
+
+
+def finalize(W, dry):
+    args = ["python3", f"{HERE}/v2o_finalize.py", W] + (["--dry-run"] if dry else [])
+    p = subprocess.run(args, capture_output=True, text=True)
+    return p.returncode, p.stdout, p.stderr
+
+
+def revise_ok(W, draft, edited):
+    """修订守卫：时间戳覆盖 ≥90%、知识点不减、问题总数下降；原稿过短时字数不能再减。"""
+    ia, a = lint(draft, W)
+    ib, b = lint(edited, W)
+    ts_keep = len(set(b["timestamps"]) & set(a["timestamps"])) / max(1, len(a["timestamps"]))
+    core_a, core_b = a["over_n"] + a["under_n"], b["over_n"] + b["under_n"]
+    improved = (core_b < core_a or len(ib) < len(ia)
+                # 过短时一轮补不到下限也算进步：字数涨 ≥10% 且没变啰嗦
+                or (a["under_n"] and b["body_chars"] >= a["body_chars"] * 1.1 and b["over_n"] <= a["over_n"]))
+    ok = (ts_keep >= 0.9 and b["knowledge_points"] >= a["knowledge_points"] and improved
+          and b["ground_n"] <= a["ground_n"] + 3  # 补写会带来新数字，允许少量待核对项
+          and b["body_chars"] >= 1500 and (a["under_n"] == 0 or b["body_chars"] >= a["body_chars"]))
+    return ok, {"ts_keep": round(ts_keep, 2), "kp": [a["knowledge_points"], b["knowledge_points"]],
+                "chars": [a["body_chars"], b["body_chars"]], "issues": [len(ia), len(ib)],
+                "ground": [a["ground_n"], b["ground_n"]]}
+
+
+def revise_prompt(issues, stats, note, cj):
+    parts = ["下面是你写的草稿和质检发现的问题。做一轮修订：",
+             "- 保留全部已有知识点、时间戳、事实和待核实标注；"]
+    if stats["over_n"]:
+        parts.append("- 啰嗦问题：只删重复判断、合并同类 callout、去掉多余的「（补充）」前缀；")
+    if stats["under_n"]:
+        parts.append("- 遗漏问题：按下面附的原文补写漏掉时段的论点（每条带该时段字幕里出现过的时间戳），补的是视频内容，不是评论；")
+    if stats["ground_n"]:
+        parts.append("- 事实问题：对照字幕改正写错的数字/人名；字幕里确实没有、来自你自己知识的内容，在该行注明「（补充）」或「待核实」；")
+    parts.append("- 其他地方不动。\n\n【质检问题】\n" + "\n".join(f"- {i}" for i in issues))
+    if stats["gaps"]:
+        parts.append("\n【漏掉时段的字幕原文】\n" + "\n".join(t[:1500] for _, _, t in stats["gaps"][:6]))
+    parts.append(f"\n{PROTO}\n\n【草稿 note.md】\n{note}\n\n【草稿 canvas_spec.json】\n{cj}")
+    return "\n".join(parts)
+
+
+def main():
+    W = sys.argv[1].rstrip("/")
+    ctx = json.load(open(f"{W}/ctx.json", encoding="utf-8"))
+    for f in ("result.json", "duplicate.txt"):
+        if os.path.exists(f"{W}/{f}"):
+            os.remove(f"{W}/{f}")
+    log = {"model": MODEL, "calls": [], "steps": []}
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    os.makedirs(f"{W}/drafts", exist_ok=True)
+
+    def snap(tag):  # 每一版都留底，供对比、回滚和评测
+        for f, ext in (("note.md", "md"), ("canvas_spec.json", "json")):
+            if os.path.exists(f"{W}/{f}"):
+                shutil.copy(f"{W}/{f}", f"{W}/drafts/{stamp}-{tag}.{ext}")
+
+    snap("prev")  # 上一次运行（可能是别的引擎）留下的稿子
+    for f in ("note.md", "canvas_spec.json"):  # 清掉旧稿，避免本次起草失败时兜底修的是旧稿
+        if os.path.exists(f"{W}/{f}"):
+            os.remove(f"{W}/{f}")
+
+    def save_log():
+        json.dump(log, open(f"{W}/llm_log.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+    msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": build_card(W, ctx)}]
+    note = cj = None
+    for attempt in range(2):  # hy4 偶尔推理失控、耗尽 max_tokens 却没有正文：免费模型，重试一次
+        try:
+            with ui.stage("hy4 起草" + (f"（重试 {attempt}）" if attempt else "")) as st:
+                try:
+                    out = chat(msgs, log["calls"], st)
+                except Exception as e:
+                    st.fail = f"网关调用失败：{e}"
+                    raise
+                st.done = tokens(log["calls"])
+                if "===NOTE_MD_END===" not in out:
+                    st.fail = f"没有按协议输出（finish={log['calls'][-1]['finish_reason']}，{tokens(log['calls'])}）"
+        except Exception as e:  # 连不上、鉴权失败、5xx 都算网关不可用：交给 bin/v2o 决定暂停还是回退
+            log["steps"].append(f"draft 调用失败: {e}"); save_log(); print(f"v2o_llm: 网关不可用 {e}", file=sys.stderr); sys.exit(6)
+        note, cj = parse(out)
+        if note and cj:
+            break
+        log["steps"].append({"draft_retry": attempt + 1, "finish_reason": log["calls"][-1]["finish_reason"],
+                             "tail": out[-300:]})
+    if not note or not cj:
+        save_log(); print("v2o_llm: 两次起草都没有按协议输出", file=sys.stderr); sys.exit(1)
+    write(W, note, cj)
+    snap("draft")
+    issues, stats = lint(note, W)
+    kinds = [k for k, n in (("啰嗦", stats["over_n"]), ("遗漏", stats["under_n"]), ("事实", stats["ground_n"])) if n]
+    ui.line(f"  {'!' if issues else '✓'} 质检  {'、'.join(kinds) + ' → 修订' if issues else '无问题'}"
+            f"  · {stats['knowledge_points']} 个知识点 · {stats['body_chars']} 字")
+    slim = lambda st: {k: v for k, v in st.items() if k not in ("timestamps", "gaps", "ground")}
+    log["steps"].append({"draft_lint": issues, "stats": slim(stats)})
+
+    # 修订轮：啰嗦 / 遗漏 / 事实问题任一存在、且草稿本身能过校验时做；守卫不过就保留草稿
+    rc, _, err = finalize(W, dry=True)
+    if TRIM and issues and rc in (0, 5):
+        edit_msgs = [{"role": "system", "content": SYSTEM},
+                     {"role": "user", "content": revise_prompt(issues, stats, note, cj)}]
+        with ui.stage("hy4 修订") as st:
+            try:
+                n2, c2 = parse(chat(edit_msgs, log["calls"], st))
+            except Exception as e:
+                n2 = c2 = None; log["steps"].append(f"revise 调用失败: {e}"); st.fail = str(e)
+            if n2 and c2:
+                ok, g = revise_ok(W, note, n2)
+                st.done = (f"{'采纳' if ok else '未采纳'} · 问题 {g['issues'][0]}→{g['issues'][1]} · "
+                           f"{g['chars'][0]}→{g['chars'][1]} 字")
+        if n2 and c2:
+            write(W, n2, c2)
+            snap("revise")
+            rc2, _, _ = finalize(W, dry=True)
+            if ok and rc2 in (0, 5):
+                note, cj = n2, c2
+                i2, s2 = lint(n2, W)
+                log["steps"].append({"revise": "accepted", "guard": g, "lint_after": i2, "stats_after": slim(s2)})
+            else:
+                write(W, note, cj)
+                log["steps"].append({"revise": "rejected", "guard": g, "finalize_rc": rc2})
+
+    # finalize 修错循环（真正写入 vault）
+    for rnd in range(FIX_ROUNDS + 1):
+        with ui.stage("校验写入" if rnd == 0 else f"校验写入（修错第 {rnd} 轮后）") as st:
+            rc, so, err = finalize(W, dry=False)
+            st.done = {0: "已写入 vault", 5: "重复，跳过"}.get(rc, "")
+            if rc not in (0, 5):
+                st.fail = f"{err.count('❌')} 个错误"
+        log["steps"].append({"finalize_round": rnd, "rc": rc, "stderr": err[-1500:]})
+        if rc == 0:
+            r = json.load(open(f"{W}/result.json", encoding="utf-8"))
+            r["engine"] = MODEL
+            json.dump(r, open(f"{W}/result.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+            save_log(); print(so.strip()); sys.exit(0)
+        if rc == 5:
+            save_log(); print(err.strip(), file=sys.stderr); sys.exit(5)
+        if rnd == FIX_ROUNDS:
+            break
+        fix = [{"role": "system", "content": SYSTEM},
+               {"role": "user", "content": f"v2o_finalize.py 校验失败，逐条修正后输出完整的两个文件。\n\n【校验报错】\n{err}\n\n"
+                f"{PROTO}\n\n【当前 note.md】\n{note}\n\n【当前 canvas_spec.json】\n{cj}"}]
+        try:
+            with ui.stage(f"hy4 修错第 {rnd + 1} 轮") as st:
+                n3, c3 = parse(chat(fix, log["calls"], st))
+                st.done = tokens(log["calls"])
+        except Exception as e:
+            log["steps"].append(f"fix 调用失败: {e}"); break
+        if not n3 or not c3:
+            log["steps"].append("fix 输出缺少标记"); break
+        note, cj = n3, c3
+        write(W, note, cj)
+        snap(f"fix{rnd + 1}")
+    save_log()
+    print("v2o_llm: finalize 未通过，交给 Claude 兜底", file=sys.stderr)
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
