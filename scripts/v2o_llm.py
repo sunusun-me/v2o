@@ -6,7 +6,8 @@
 写入: note.md, canvas_spec.json, llm_log.json；通过后由 v2o_finalize.py 写入 vault
 退出码: 0 成功 / 5 重复（不写入）
         6 网关不可用（连不上 / 5xx / 限流；没有稿子，调用方应暂停）
-        7 配置错误（缺 key、鉴权失败；整批停，不回退 Claude）
+        7 配置错误（缺 key、401/403、404 模型不存在、422 参数不认、同一请求两次 400；整批停，不回退 Claude）
+        70 内部错误（未预期的异常，如缺 rg、任务卡读不到；整批停，不回退 Claude）
         1 没有稿子（两次起草都没按协议输出）
         2 有稿子但没过 finalize（调用方可让 Claude 修稿）
 
@@ -32,11 +33,24 @@ sys.path.insert(0, HERE)
 from v2o_lint import body_of, kp_titles, links, lint, load_work, num_values, trim_links  # noqa: E402
 from v2o_ui import ui  # noqa: E402
 
+def envnum(name, default, cast=float):
+    """数值型配置：写错时按配置错误退出（7），否则模块加载就抛异常、退出码 1，会被当成「没出稿」去调 Opus。"""
+    v = os.environ.get(name, default)
+    try:
+        return cast(v)
+    except ValueError:
+        print(f"v2o_llm: 配置错误 {name}={v!r} 不是数字", file=sys.stderr)
+        sys.exit(7)
+
+
 BASE = os.environ.get("V2O_LLM_BASE", "http://127.0.0.1:3002/v1").rstrip("/")
 MODEL = os.environ.get("V2O_LLM_MODEL", "tencent/hy4-flash:free")
-MAX_TOKENS = int(os.environ.get("V2O_LLM_MAX_TOKENS", "32000"))
-FIX_ROUNDS = int(os.environ.get("V2O_LLM_FIX_ROUNDS", "2"))
+MAX_TOKENS = envnum("V2O_LLM_MAX_TOKENS", "32000", int)
+FIX_ROUNDS = envnum("V2O_LLM_FIX_ROUNDS", "2", int)
 TRIM = os.environ.get("V2O_LLM_TRIM", "1") != "0"
+READ_TIMEOUT = envnum("V2O_LLM_READ_TIMEOUT", "120")    # 单次读超时（流里两块数据的最大间隔）
+TOTAL_TIMEOUT = envnum("V2O_LLM_TOTAL_TIMEOUT", "900")  # 单次调用总时限
+RETRY_429 = envnum("V2O_LLM_RETRY_429", "2", int)
 PROMPT = os.environ.get("V2O_LLM_PROMPT", "slim")  # slim=references/prompt-llm.md（默认）；full=SKILL 摘录+作业手册
 REASONING = os.environ.get("V2O_LLM_REASONING", "none")  # A/B（30 次实跑）：none 快 3.4 倍、0 失控、内容量持平
 
@@ -92,15 +106,32 @@ def chat(messages, log, st=None, think=True):
                                  headers={"Content-Type": "application/json",
                                           "Authorization": "Bearer " + api_key()})
     t = time.time()
-    resp = urllib.request.urlopen(req, timeout=1200)
+    for i in range(RETRY_429 + 1):  # 免费模型限流是瞬时的：按 Retry-After 退避
+        try:
+            resp = urllib.request.urlopen(req, timeout=READ_TIMEOUT)
+            break
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or i == RETRY_429:
+                raise
+            try:
+                wait = float(e.headers.get("Retry-After") or 0)
+            except ValueError:
+                wait = 0
+            wait = min(max(wait, 10 * (i + 1)), 60)
+            log.append({"retry_429": i + 1, "wait_s": wait})
+            if st is not None:
+                st.detail = f"限流，{int(wait)} 秒后重试"
+            time.sleep(envnum("V2O_LLM_429_SLEEP_SCALE", "1") * wait)
     if not stream:
         o = json.load(resp)
         ch = o["choices"][0]
         log.append({"elapsed_s": round(time.time() - t, 1), "finish_reason": ch.get("finish_reason"),
                     "usage": o.get("usage"), "model": o.get("model")})
         return ch["message"].get("content") or ""
-    parts, think, finish, usage, model = [], 0, None, None, None
+    parts, n_think, finish, usage, model = [], 0, None, None, None
     for raw in resp:
+        if time.time() - t > TOTAL_TIMEOUT:
+            raise TimeoutError(f"单次调用超过总时限 {int(TOTAL_TIMEOUT)} 秒")
         line = raw.decode("utf-8", "replace").strip()
         if not line.startswith("data:"):
             continue
@@ -118,10 +149,10 @@ def chat(messages, log, st=None, think=True):
             if d.get("content"):
                 parts.append(d["content"])
             if d.get("reasoning_content") or d.get("reasoning"):
-                think += 1
+                n_think += 1
             finish = ch.get("finish_reason") or finish
         if st is not None:  # 每个 chunk 大约一个 token，只作进度参考；准确数以 usage 为准
-            st.detail = f"推理 {think:,} · 正文 {len(parts):,} chunks"
+            st.detail = f"推理 {n_think:,} · 正文 {len(parts):,} chunks"
     log.append({"elapsed_s": round(time.time() - t, 1), "finish_reason": finish, "usage": usage, "model": model,
                 "think": think})
     return "".join(parts)
@@ -149,8 +180,11 @@ def vault_names(ctx):
     """同频道已有笔记的文件名（双链裁剪时优先保留）。"""
     if not VAULT or not os.path.isdir(VAULT):
         return []
-    p = subprocess.run(["rg", "-l", "--glob", "*.md", "-F", f'channel: "{ctx.get("channel", "")}"', VAULT],
-                       capture_output=True, text=True)
+    try:
+        p = subprocess.run(["rg", "-l", "--glob", "*.md", "-F", f'channel: "{ctx.get("channel", "")}"', VAULT],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):  # 没装 rg 或 vault 太大：不查双链也能写，不能因此失败
+        p = subprocess.CompletedProcess([], 1, "", "")
     return [os.path.basename(x)[:-3] for x in p.stdout.split()]
 
 
@@ -158,8 +192,11 @@ def vault_hits(ctx):
     """同频道已有笔记，供双链。只读 vault。"""
     if not VAULT or not os.path.isdir(VAULT):
         return "（vault 不可读，按概念名写 [[概念]] 即可）"
-    p = subprocess.run(["rg", "-l", "--glob", "*.md", "-F", f'channel: "{ctx.get("channel", "")}"', VAULT],
-                       capture_output=True, text=True)
+    try:
+        p = subprocess.run(["rg", "-l", "--glob", "*.md", "-F", f'channel: "{ctx.get("channel", "")}"', VAULT],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):  # 没装 rg 或 vault 太大：不查双链也能写，不能因此失败
+        p = subprocess.CompletedProcess([], 1, "", "")
     names = sorted(os.path.basename(x)[:-3] for x in p.stdout.split())[-10:]
     if not names:
         return "（vault 里没有同频道笔记，按概念名写 [[概念]] 即可）"
@@ -311,11 +348,12 @@ def main():
         except ConfigError as e:
             log["steps"].append(f"配置错误: {e}"); save_log(); print(f"v2o_llm: 配置错误 {e}", file=sys.stderr); sys.exit(7)
         except urllib.error.HTTPError as e:
-            if e.code in (401, 403):
-                log["steps"].append(f"鉴权失败: {e}"); save_log(); print(f"v2o_llm: 配置错误（鉴权失败）{e}", file=sys.stderr); sys.exit(7)
-            if e.code >= 500 or e.code == 429:
+            # 401/403 鉴权；404 模型不存在（如 :free 下架）；422 参数不认；400 连续两次：都是配置问题，回退 Claude 只会每条都烧额度
+            if e.code in (401, 403, 404, 422) or (e.code == 400 and attempt == 1):
+                log["steps"].append(f"配置错误: {e}"); save_log(); print(f"v2o_llm: 配置错误 {e}", file=sys.stderr); sys.exit(7)
+            if e.code >= 500 or e.code == 429:  # 429 已在 chat() 里退避重试过
                 log["steps"].append(f"网关不可用: {e}"); save_log(); print(f"v2o_llm: 网关不可用 {e}", file=sys.stderr); sys.exit(6)
-            log["steps"].append({"draft_retry": attempt + 1, "error": str(e)})  # 400 等：换个推理模式再试一次
+            log["steps"].append({"draft_retry": attempt + 1, "error": str(e)})  # 第一次 400：可能是瞬时问题，再试一次
             continue
         except urllib.error.URLError as e:  # 连不上：网关不可用
             log["steps"].append(f"网关不可用: {e}"); save_log(); print(f"v2o_llm: 网关不可用 {e}", file=sys.stderr); sys.exit(6)
@@ -420,4 +458,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException as e:  # 未预期的异常默认退出码是 1，会被当成「没出稿」去调 Opus；统一改成 70 让调用方暂停
+        import traceback
+        traceback.print_exc()
+        print(f"v2o_llm: 内部错误 {type(e).__name__}: {e}", file=sys.stderr)
+        sys.exit(70)

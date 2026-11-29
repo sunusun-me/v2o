@@ -102,7 +102,26 @@ def check_note(note, ctx, errs, warns):
 
 
 def check_spec(spec, errs, warns):
+    if not isinstance(spec, dict) or not isinstance(spec.get("sections"), list):
+        errs.append("canvas_spec.json 顶层必须是对象，且含 sections 数组")
+        return
     secs = spec.get("sections") or []
+    n0 = len(errs)
+    # 必需字段：缺了 build_canvas 会抛 KeyError（traceback 不是可读的 ❌，回喂模型也是噪声）
+    for i, sec in enumerate(secs, 1):
+        if not isinstance(sec, dict):
+            errs.append(f"第 {i} 个模块不是对象"); continue
+        for f in ("key", "title"):
+            if not isinstance(sec.get(f), str) or not sec.get(f).strip():
+                errs.append(f"第 {i} 个模块缺少字段 {f}（须为非空字符串）")
+        for j, pt in enumerate(sec.get("points") or [], 1):
+            if not isinstance(pt, dict):
+                errs.append(f"模块「{sec.get('title')}」第 {j} 个知识点不是对象"); continue
+            for f in ("key", "text"):
+                if not isinstance(pt.get(f), str) or not pt.get(f).strip():
+                    errs.append(f"模块「{sec.get('title')}」第 {j} 个知识点缺少字段 {f}（须为非空字符串）")
+    if len(errs) > n0:  # 只看本函数新增的字段错误；note 的错误不影响 Canvas 继续检查
+        return
     if not 3 <= len(secs) <= 7:
         errs.append(f"Canvas 一级模块 {len(secs)} 个，要求 3–7 个")
     keys = set()

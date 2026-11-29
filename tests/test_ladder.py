@@ -6,7 +6,7 @@
       PATH 里放假的 claude（只记录参数）和假的 yt-dlp（直接失败），HOME 指向临时目录，
       然后跑真正的 bin/v2o，断言：退出情况、网关收到的请求、Claude 被调用的次数和顺序。
 """
-import http.server, json, os, shutil, socket, subprocess, sys, tempfile, threading, unittest
+import http.server, json, os, shutil, socket, subprocess, sys, tempfile, threading, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.dirname(HERE)
@@ -39,13 +39,20 @@ class Gateway:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 gw.requests.append(body)
                 kind = gw.script[min(len(gw.requests), len(gw.script)) - 1]
-                if kind in ("http500", "http401"):
-                    self.send_response(int(kind[4:])); self.end_headers(); return
+                if kind.startswith("http"):
+                    self.send_response(int(kind[4:]))
+                    if kind == "http429":
+                        self.send_header("Retry-After", "1")
+                    self.end_headers(); return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream"); self.end_headers()
 
                 def ev(o):
                     self.wfile.write(f"data: {json.dumps(o, ensure_ascii=False)}\n\n".encode()); self.wfile.flush()
+                if kind == "stall":  # 发一块后卡住不动：客户端应在读超时后放弃这次起草
+                    ev({"choices": [{"delta": {"content": "===NOTE_MD_BEGIN===\n---"}}]})
+                    time.sleep(6)
+                    return
                 if kind == "runaway":  # 只有推理、没有正文，撞上 max_tokens
                     for _ in range(5):
                         ev({"choices": [{"delta": {"reasoning_content": "想想想"}}]})
@@ -73,16 +80,22 @@ def free_port():
 
 
 class Ladder(unittest.TestCase):
-    def run_v2o(self, port, key=True, extra_env=None):
+    def run_v2o(self, port, key=True, extra_env=None, broken_ctx=False, no_rg=False):
         home = tempfile.mkdtemp(prefix="v2o-test-")
         self.addCleanup(shutil.rmtree, home, True)
         cache = f"{home}/cache/youtube-TESTVID0001"
         os.makedirs(cache); os.makedirs(f"{home}/vault"); os.makedirs(f"{home}/bin")
         for f in ("ctx.json", "meta.json", "transcript.md"):
             shutil.copy(f"{FX}/{f}", cache)
+        if broken_ctx:  # 字幕不是合法 UTF-8：抓取命中缓存时不读它，v2o_llm 读时抛异常 → 内部错误
+            with open(f"{cache}/transcript.md", "ab") as f:
+                f.write(b"\xff\xfe\xfa bad bytes\n")
         calls = f"{home}/claude_calls.txt"
-        with open(f"{home}/bin/claude", "w") as f:  # 假 claude：只记录 --model
-            f.write('#!/bin/sh\nm=""\nwhile [ $# -gt 0 ]; do [ "$1" = --model ] && m="$2"; shift; done\n'
+        argv = f"{home}/claude_argv.txt"
+        self.argv_file = argv
+        with open(f"{home}/bin/claude", "w") as f:  # 假 claude：记录 --model 和全部参数
+            f.write('#!/bin/sh\nprintf "%s\\037" "$@" >> "' + argv + '"\nprintf "\\036" >> "' + argv + '"\n'
+                    'm=""\nwhile [ $# -gt 0 ]; do [ "$1" = --model ] && m="$2"; shift; done\n'
                     f'echo "$m" >> "{calls}"\n')
         with open(f"{home}/bin/yt-dlp", "w") as f:
             f.write("#!/bin/sh\nexit 1\n")
@@ -91,7 +104,11 @@ class Ladder(unittest.TestCase):
         with open(conf, "w") as f:
             f.write(f'export V2O_VAULT="{home}/vault"\nexport V2O_DEDUPE_DIR="{home}/vault"\n'
                     f'export V2O_INBOX="{home}/videos.md"\n')
-        env = {"PATH": f"{home}/bin:/usr/bin:/bin:/opt/homebrew/bin", "HOME": home, "V2O_CONFIG": conf,
+        path = f"{home}/bin:/usr/bin:/bin" + ("" if no_rg else ":/opt/homebrew/bin")
+        if no_rg:  # 只把 python3 链进来，不给 rg
+            os.symlink(sys.executable, f"{home}/bin/python3")
+        env = {"PATH": path, "HOME": home, "V2O_CONFIG": conf, "V2O_LLM_READ_TIMEOUT": "2",
+               "V2O_LLM_429_SLEEP_SCALE": "0",
                "V2O_CACHE": f"{home}/cache", "V2O_LLM_BASE": f"http://127.0.0.1:{port}/v1",
                "V2O_LLM_TRIM": "0", "LANG": "en_US.UTF-8"}
         if key:
@@ -155,6 +172,77 @@ class Ladder(unittest.TestCase):
         gw, p, claude, notes = self.scenario(["bad"])  # 起草 + 2 轮修错都给坏稿
         self.assertEqual(len(gw.requests), 3)
         self.assertEqual(claude, ["sonnet", "opus"])  # 假 claude 什么都不修，所以两级都会走到
+
+    # —— 第二轮评审 #1：错误分类 ——
+    def test_404_model_missing_pauses_without_claude(self):
+        gw, p, claude, notes = self.scenario(["http404"])
+        self.assertEqual(claude, [])
+        self.assertIn("配置错误", p.stdout + p.stderr)
+
+    def test_422_pauses_without_claude(self):
+        gw, p, claude, notes = self.scenario(["http422"])
+        self.assertEqual(claude, [])
+
+    def test_400_twice_pauses_without_claude(self):
+        gw, p, claude, notes = self.scenario(["http400", "http400"])
+        self.assertEqual(len(gw.requests), 2)
+        self.assertEqual(claude, [])
+        self.assertIn("配置错误", p.stdout + p.stderr)
+
+    def test_400_then_ok_succeeds(self):
+        gw, p, claude, notes = self.scenario(["http400", "ok"])
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        self.assertEqual(claude, [])
+
+    def test_429_backoff_then_ok(self):
+        gw, p, claude, notes = self.scenario(["http429", "ok"])
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        self.assertEqual(len(gw.requests), 2)
+        self.assertEqual(claude, [])
+
+    def test_429_persistent_pauses_without_claude(self):
+        gw, p, claude, notes = self.scenario(["http429"])
+        self.assertEqual(len(gw.requests), 3)  # 1 次 + 退避重试 2 次
+        self.assertEqual(claude, [])
+        self.assertIn("网关不可用", p.stdout + p.stderr)
+
+    def test_stall_times_out_then_retry_ok(self):
+        gw, p, claude, notes = self.scenario(["stall", "ok"])
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        self.assertEqual(claude, [])
+
+    def test_internal_error_pauses_without_claude(self):
+        gw, p, claude, notes = self.scenario(["ok"], broken_ctx=True)
+        self.assertEqual(claude, [])
+        self.assertIn("内部错误", p.stdout + p.stderr)
+
+    def test_no_rg_still_works(self):
+        gw, p, claude, notes = self.scenario(["ok"], no_rg=True)
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        self.assertEqual(claude, [])
+
+    def test_fix_round_succeeds_without_claude(self):
+        gw, p, claude, notes = self.scenario(["bad", "ok"])
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        self.assertEqual(len(gw.requests), 2)
+        self.assertEqual(claude, [])
+
+    def test_bad_numeric_config_pauses_without_claude(self):
+        gw, p, claude, notes = self.scenario(["ok"], extra_env={"V2O_LLM_MAX_TOKENS": "abc"})
+        self.assertEqual(claude, [])
+        self.assertIn("配置错误", p.stdout + p.stderr)
+
+    # —— 第二轮评审 #2：Claude 兜底不给任何目录权限 ——
+    def test_claude_gets_no_directory_access(self):
+        gw, p, claude, notes = self.scenario(["bad"])
+        self.assertEqual(claude, ["sonnet", "opus"])
+        calls = [c.split("\x1f") for c in open(self.argv_file).read().split("\x1e") if c.strip()]
+        self.assertEqual(len(calls), 2)
+        for args in calls:
+            self.assertNotIn("--add-dir", args)
+            prompt = args[args.index("-p") + 1]
+            self.assertIn("/_skill/", prompt)
+            self.assertNotIn(os.path.join(SKILL, "references"), prompt)
 
 
 if __name__ == "__main__":
