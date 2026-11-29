@@ -171,3 +171,4 @@
 - #5：`v2o_fetch.py` 新增 `pick_source`：yt-dlp 字幕 → Agent Reach → ASR，每个来源都过 sanity，不合格降级到下一个，全部不合格才退出 3 并列出各来源原因；yt-dlp 字幕写固定前缀 `sub.ytdlp.*` 且先清旧文件。
 - 测试：ladder 25 → 28（毒药视频不卡收件箱、Claude 工具面/环境/cwd 精确断言、`V2O_LLM_CTX` 预估跳过网关；原「两次 400」用例改为断言探针也 400 才暂停），fetch 8 → 12（截断降级、来源出错跳过、全部不合格逐个报因、无来源）。全部 79 个测试通过。
 - 实跑：XDCnpgTcQMo 用临时缓存重新抓取，产出 `sub.ytdlp.en-US.srt`，transcript 与原缓存逐行一致。
+- 实跑降级：BV1pdh36pEkn（原缓存字幕只到 26%）重新抓取，Agent Reach 无字幕 → 正确降级到 ASR，但下载音频时 B 站返回 HTTP 567 限流，退出 4。降级逻辑走通，ASR 端到端 UNVERIFIED。
