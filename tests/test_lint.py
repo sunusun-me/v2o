@@ -4,7 +4,7 @@ import json, os, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
-from v2o_lint import cites, ground, under  # noqa: E402
+from v2o_lint import cites, ground, kp_chars_median, under  # noqa: E402
 
 CTX = {"title": "Spanda Kārikā 精读", "channel": "snowsir", "description": ""}
 
@@ -117,8 +117,13 @@ L30 = [(t, f"第{t}秒") for t in range(0, 1800, 60)]
 TR30 = "\n".join(f"[{t // 60:02d}:00] {x}" for t, x in L30)
 
 
-def note30(times):
-    return "---\ntitle: x\n---\n" + "".join(f"- **[[点{i}]]**：内容 [{t // 60:02d}:00]\n" for i, t in enumerate(times))
+SUB = ("  - 依据/例子：讲者用一个具体的实验和两组对照数据说明这个论点成立的原因与过程\n"
+       "  - 适用条件与局限：只在样本足够大时成立，小样本和极端情况下结论可能反转需要谨慎\n")
+
+
+def note30(times, deep=True):
+    return "---\ntitle: x\n---\n" + "".join(f"- **[[点{i}]]**：内容 [{t // 60:02d}:00]\n" + (SUB if deep else "")
+                                            for i, t in enumerate(times))
 
 
 class Coverage(unittest.TestCase):  # 阶段 D：用 37 篇 Claude 笔记定标的覆盖与知识点下限
@@ -135,6 +140,17 @@ class Coverage(unittest.TestCase):  # 阶段 D：用 37 篇 Claude 笔记定标�
         issues, _, st = under(note30(range(0, 1800, 220)), TR30, L30, 1800)
         self.assertEqual(st["kp_short"], 1)
         self.assertEqual(st["need_kp"], 15)
+
+    def test_shallow_points_flagged(self):  # 第三轮 C：数量够、分布匀，但每个知识点只有标题一句
+        issues, _, st = under(note30(range(0, 1800, 110), deep=False), TR30, L30, 1800)
+        self.assertEqual((st["kp_short"], st["thin"], st["big_gaps"]), (0, [], []))
+        self.assertEqual(st["kp_shallow"], 1)
+        self.assertIn("依据/例子", issues[-1])
+
+    def test_kp_chars_median_ignores_timestamps(self):
+        # 「-**[[甲]]**：一二三」14 字、「-**乙**：四五」9 字（链接里的 URL 随时间戳一起去掉）
+        self.assertEqual(kp_chars_median("- **[[甲]]**：一二三 [01:00](https://x.com/?t=60)\n- **乙**：四五 [02:00]\n"), 11.5)
+        self.assertIsNone(kp_chars_median("- **甲**：没有时间戳的块不计\n"))
 
 
 if __name__ == "__main__":

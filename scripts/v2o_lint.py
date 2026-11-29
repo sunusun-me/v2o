@@ -28,6 +28,7 @@ LIMITS = {
     "KP_BASE": 14,           # 知识点下限 = min(KP_CAP, KP_BASE + KP_PER_MIN × 分钟, 分钟)
     "KP_PER_MIN": 0.05,
     "KP_CAP": 25,
+    "KP_CHARS_MIN": 80,  # 知识点块字数中位数下限（第三轮 C 定标：Claude 基线误拦 1/37、hy4 0/30；只留首句 37/37、删依据子条 26/37 拦下）
     "LINKS_MAX": 30,         # 双链超过这个数就确定性裁剪 …
     "LINKS_KEEP": 25,        # … 裁到这个数
 }
@@ -89,8 +90,8 @@ def load_work(W):
     return tr, lines, dur or (lines[-1][0] + 60 if lines else 0)
 
 
-def kp_times(body):
-    """每个知识点块（从「- **」到下一个块）的第一个时间戳（秒）。"""
+def kp_blocks(body):
+    """知识点块：「- **」开头的行加其后的缩进子条。返回 [[行, …], …]。"""
     out, cur = [], None
     for ln in body.splitlines():
         if re.match(r"^- \*\*", ln):
@@ -99,22 +100,29 @@ def kp_times(body):
             cur.append(ln)
         else:
             cur = None
-    res = []
-    for b in out:
-        m = TS.search("\n".join(b))
-        if m:
-            res.append(to_sec(m[1]))
-    return res
+    return out
+
+
+def kp_times(body):
+    """每个知识点块的第一个时间戳（秒）。"""
+    return [to_sec(m[1]) for m in (TS.search("\n".join(b)) for b in kp_blocks(body)) if m]
+
+
+def kp_chars_median(body):
+    """带时间戳的知识点块去掉时间戳和空白后的字数中位数；没有这样的块返回 None。"""
+    n = sorted(len(re.sub(r"\s", "", TS.sub("", "\n".join(b)))) for b in kp_blocks(body) if TS.search("\n".join(b)))
+    return (n[len(n) // 2] if len(n) % 2 else (n[len(n) // 2 - 1] + n[len(n) // 2]) / 2) if n else None
 
 
 def under(note, tr, lines, dur):
     """覆盖与深度检查。返回 (问题列表, 补写材料 [(起, 止, 字幕原文)], 统计)。
     - 每 10 分钟时段至少 WIN_KP 个知识点；连续无引用 ≤ GAP_MAX 秒；
     - 知识点总数 ≥ min(KP_CAP, KP_BASE + KP_PER_MIN×分钟, 分钟)；
+    - 知识点块字数中位数 ≥ KP_CHARS_MIN（拦「数量够但每条都浅」）；
     - 正文字数只记录（need_chars），不算问题。
     定标：Claude 基线 97% 通过；「删掉后半」「只留前 1/3」100% 拦下，「挖空中间 1/3」84%，「隔一删一」81%（由知识点下限拦）。"""
     body = body_of(note)
-    issues, st = [], {"thin": [], "big_gaps": [], "windows": 0, "kp_short": 0,
+    issues, st = [], {"thin": [], "big_gaps": [], "windows": 0, "kp_short": 0, "kp_shallow": 0,
                       "need_chars": int(min(LIMITS["MIN_CAP"], max(LIMITS["MIN_FLOOR"], LIMITS["MIN_PER_MIN"] * dur / 60)))}
     if not (dur and lines):
         return issues, [], st
@@ -144,6 +152,11 @@ def under(note, tr, lines, dur):
     if len(kps) < need_kp:
         st["kp_short"] = 1
         issues.append(f"知识点只有 {len(kps)} 个，{int(m)} 分钟的视频至少应有 {need_kp} 个：从下附字幕里补写遗漏的论点。")
+    med = kp_chars_median(body)
+    st["kp_chars_med"] = med
+    if med is not None and med < LIMITS["KP_CHARS_MIN"]:  # 数量够但每条都浅：多数知识点只有标题一句
+        st["kp_shallow"] = 1
+        issues.append(f"知识点平均只有 {med:g} 字，多数只有一句标题：给每个知识点补上「依据/例子」和「适用条件与局限」子条。")
     # 补写材料：先给空时段和长空白所在时段，再给知识点最稀的时段
     gap_wins = [w for w in wins if any(x < w[2] and y > w[1] for x, y in st["big_gaps"])]
     pick = thin + [w for w in gap_wins if w not in thin]
@@ -320,15 +333,7 @@ def cites(note, tr, lines):
             bad.append((f"[{m[1]}]", f"字幕里没有这个起始时间，最近的是 [{hms(near)}]"))
     ref_nums = num_values(tr)
     ref_words = {w.lower() for w in re.findall(CAMEL, deaccent(tr))}
-    blocks, cur = [], None
-    for ln in body.splitlines():
-        if re.match(r"^- \*\*", ln):
-            cur = [ln]; blocks.append(cur)
-        elif cur is not None and ln.startswith("  "):
-            cur.append(ln)
-        else:
-            cur = None
-    for blk in blocks:
+    for blk in kp_blocks(body):
         m = TS.search(blk[0]) or TS.search("\n".join(blk))
         if not m:
             continue
@@ -406,7 +411,7 @@ def lint(note, W=None):
         u, gaps, ust = under(note, tr, lines, dur)
         issues += u
         stats["under_n"], stats["gaps"] = len(u), gaps
-        stats["under_score"] = len(ust["thin"]) + len(ust["big_gaps"]) + ust["kp_short"]
+        stats["under_score"] = len(ust["thin"]) + len(ust["big_gaps"]) + ust["kp_short"] + ust["kp_shallow"]
         stats["need_chars"] = ust["need_chars"]
         stats["coverage"] = f"{ust['windows'] - len(ust['thin'])}/{ust['windows']}"
         try:
