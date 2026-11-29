@@ -236,6 +236,41 @@ def sanity(lines, dur):
     return None
 
 
+def ytdlp_srt(url, work, lang, kind):
+    """yt-dlp 字幕写到固定前缀 sub.ytdlp.*，先清旧文件，避免选到上次的或别的来源的 srt。"""
+    for f in glob.glob(f"{work}/sub.ytdlp*.srt"):
+        os.remove(f)
+    log(f"字幕: {lang} ({'人工' if kind == 'manual' else '自动'})")
+    flag = "--write-subs" if kind == "manual" else "--write-auto-subs"
+    ytdlp(["--skip-download", flag, "--sub-langs", lang, "--convert-subs", "srt",
+           "-o", f"{work}/sub.ytdlp.%(ext)s", url], check=False)
+    found = sorted(glob.glob(f"{work}/sub.ytdlp*.srt"))
+    return found[0] if found else None
+
+
+def pick_source(srcs, dur):
+    """按顺序试字幕来源 [(kind, lang, 取 srt 路径的函数)]：每个都过 sanity，不合格就降级到下一个（第三轮评审 #5）。
+    返回 (lines, kind, lang, None) 或 (None, None, None, 原因)。"""
+    bad = []
+    for kind, lang, get in srcs:
+        try:
+            srt = get()
+        except Exception as e:  # 某个来源出错（如 ASR 下载失败）不影响尝试下一个
+            log(f"字幕来源 {kind} 出错: {type(e).__name__}: {e}")
+            srt = None
+        if not srt:
+            continue
+        lines = dedupe(parse_srt(srt))
+        why = sanity(lines, dur)
+        if not why:
+            return lines, kind, lang, None
+        log(f"字幕不完整（来源 {kind}，{srt}）: {why}，试下一个来源")
+        bad.append(f"{kind}: {why}")
+    if bad:
+        return None, None, None, "字幕不完整: " + "；".join(bad)
+    return None, None, None, "没有字幕，也没有安装 mlx_whisper（pip install mlx-whisper）"
+
+
 def ts_link_base(url, extractor):
     p = urllib.parse.urlparse(url)
     q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query) if k not in ("t", "start")]
@@ -307,27 +342,16 @@ def main():
             open(meta_p, "w").write(raw)
         meta = json.load(open(meta_p))
         lang, kind = pick_lang(meta)
-        srt = None
+        dur = int(meta.get("duration") or 0)
+        srcs = []
         if lang and meta.get("v2o_source") != "agent-reach":
-            log(f"字幕: {lang} ({'人工' if kind == 'manual' else '自动'})")
-            flag = "--write-subs" if kind == "manual" else "--write-auto-subs"
-            ytdlp(["--skip-download", flag, "--sub-langs", lang, "--convert-subs", "srt",
-                   "-o", f"{work}/sub.%(ext)s", a.url])
-            found = glob.glob(f"{work}/sub*.srt")
-            srt = found[0] if found else None
-        if not srt and bvid:
-            srt = ar_bili_srt(bvid, work)
-            if srt:
-                kind, lang = "agent-reach", "zh"
-        if not srt:
-            srt = transcribe_audio(a.url, work)
-            kind, lang = "asr", "auto"
-        if not srt:
-            log("没有字幕，也没有安装 mlx_whisper（pip install mlx-whisper）"); sys.exit(3)
-        lines = dedupe(parse_srt(srt))
-        bad = sanity(lines, int(meta.get("duration") or 0))
-        if bad:  # 不写 transcript.md，下次重跑会重新抓取，不会把残缺字幕留在缓存里
-            log("字幕不完整:", bad, f"（来源 {kind}，{srt}）"); sys.exit(3)
+            srcs.append((kind, lang, lambda l=lang, k=kind: ytdlp_srt(a.url, work, l, k)))
+        if bvid:
+            srcs.append(("agent-reach", "zh", lambda: ar_bili_srt(bvid, work)))
+        srcs.append(("asr", "auto", lambda: transcribe_audio(a.url, work)))
+        lines, kind, lang, why = pick_source(srcs, dur)
+        if lines is None:  # 不写 transcript.md，下次重跑会重新抓取，不会把残缺字幕留在缓存里
+            log(why); sys.exit(3)
         open(f"{work}/transcript.md", "w", encoding="utf-8").write(
             build_transcript(lines, meta.get("chapters"), meta.get("duration")))
         sub_info = {"lang": lang, "kind": kind}

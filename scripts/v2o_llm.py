@@ -6,7 +6,8 @@
 写入: note.md, canvas_spec.json, llm_log.json；通过后由 v2o_finalize.py 写入 vault
 退出码: 0 成功 / 5 重复（不写入）
         6 网关不可用（连不上 / 5xx / 限流；没有稿子，调用方应暂停）
-        7 配置错误（缺 key、401/403、404 模型不存在、422 参数不认、同一请求两次 400；整批停，不回退 Claude）
+        7 配置错误（缺 key、401/403、404 模型不存在、422 参数不认、两次 400 且最小探针也失败；整批停，不回退 Claude）
+        8 这一条被拒（两次 400 但探针正常，或超过 V2O_LLM_CTX 预估；只影响本条，调用方改走 Claude 重写）
         70 内部错误（未预期的异常，如缺 rg、任务卡读不到；整批停，不回退 Claude）
         1 没有稿子（两次起草都没按协议输出）
         2 有稿子但没过 finalize（调用方可让 Claude 修稿）
@@ -156,6 +157,23 @@ def chat(messages, log, st=None, think=True):
     log.append({"elapsed_s": round(time.time() - t, 1), "finish_reason": finish, "usage": usage, "model": model,
                 "think": think})
     return "".join(parts)
+
+
+def probe(think):
+    """最小请求（同模型同参数、max_tokens=8）：分辨「这一条被拒」与「模型/参数整体不可用」。
+    返回 0 成功、HTTP 状态码，或 -1 连不上。"""
+    payload = {"model": MODEL, "messages": [{"role": "user", "content": "回复 ok"}], "max_tokens": 8, "stream": False}
+    if not think:
+        payload["reasoning_effort"] = "none"
+    req = urllib.request.Request(f"{BASE}/chat/completions", data=json.dumps(payload).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key()})
+    try:
+        urllib.request.urlopen(req, timeout=30).read()
+        return 0
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return -1
 
 
 def tokens(log):
@@ -332,6 +350,11 @@ def main():
         json.dump(log, open(f"{W}/llm_log.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": build_card(W, ctx)}]
+    ctx_lim = envnum("V2O_LLM_CTX", "0", int)  # 模型上下文 token 数；0=不预估（网关 /models 不报上限）
+    need = int(sum(len(m["content"]) for m in msgs) / 1.5) + MAX_TOKENS
+    if ctx_lim and need > ctx_lim:
+        log["steps"].append(f"单条过长: 预估 {need} > V2O_LLM_CTX {ctx_lim}"); save_log()
+        print(f"v2o_llm: 单条过长（预估 {need} token > {ctx_lim}）", file=sys.stderr); sys.exit(8)
     note = cj = None
     for attempt in range(2):  # hy4 偶尔推理失控、耗尽 max_tokens 却没有正文：免费模型，重试一次
         think = REASONING == "high" or (REASONING == "retry" and attempt == 0)
@@ -351,8 +374,19 @@ def main():
             log["steps"].append(f"配置错误: {e}"); save_log(); print(f"v2o_llm: 配置错误 {e}", file=sys.stderr); sys.exit(7)
         except urllib.error.HTTPError as e:
             # 401/403 鉴权；404 模型不存在（如 :free 下架）；422 参数不认；400 连续两次：都是配置问题，回退 Claude 只会每条都烧额度
-            if e.code in (401, 403, 404, 422) or (e.code == 400 and attempt == 1):
+            if e.code in (401, 403, 404, 422):
                 log["steps"].append(f"配置错误: {e}"); save_log(); print(f"v2o_llm: 配置错误 {e}", file=sys.stderr); sys.exit(7)
+            if e.code == 400 and attempt == 1:
+                # 两次 400 可能是参数不认（全局），也可能是这条太长/被审核（单条）。用最小探针分辨，
+                # 免得一条「毒药」视频把整个收件箱卡死（第三轮评审 #1）
+                pc = probe(think)
+                log["steps"].append({"probe": pc})
+                if pc == 0:
+                    log["steps"].append(f"单条被拒: {e}"); save_log()
+                    print("v2o_llm: 网关拒绝这一条（两次 400，最小探针正常：多半是字幕过长或内容审核）", file=sys.stderr); sys.exit(8)
+                if pc == -1 or pc >= 500 or pc == 429:
+                    log["steps"].append(f"网关不可用: 探针 {pc}"); save_log(); print(f"v2o_llm: 网关不可用 探针 {pc}", file=sys.stderr); sys.exit(6)
+                log["steps"].append(f"配置错误: {e}（探针 {pc}）"); save_log(); print(f"v2o_llm: 配置错误 {e}", file=sys.stderr); sys.exit(7)
             if e.code >= 500 or e.code == 429:  # 429 已在 chat() 里退避重试过
                 log["steps"].append(f"网关不可用: {e}"); save_log(); print(f"v2o_llm: 网关不可用 {e}", file=sys.stderr); sys.exit(6)
             log["steps"].append({"draft_retry": attempt + 1, "error": str(e)})  # 第一次 400：可能是瞬时问题，再试一次

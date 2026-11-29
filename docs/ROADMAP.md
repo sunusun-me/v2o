@@ -147,3 +147,27 @@
 - 测试：`tests/test_lint.py` 23 → 26（完整笔记通过、删后半被拦、隔一删一被知识点下限拦）；guard 测试按新规则改写夹具；全部 72 个测试通过。
 - 实跑 5 条：5/5 成功；3.5 小时视频从 8 段变 20 段且 20/20 覆盖；修订 3 采纳 1 拒绝。
 - 未做：#4c 向量检索、#8 多模型链、#9 SymSpell。
+
+# 第三轮评审（2026-11-28）
+
+来源：外部模型对第三轮 `docs/REVIEW.md` 的评审（10 条）。核实后分阶段：A 修真问题、B 埋点、C 定标验证、D 可选（真 Claude 金丝雀、多模型、重构）。
+
+| # | 建议 | 核实 | 状态 |
+|---|---|---|---|
+| 1 | 单条「毒药」视频两次 400 → 退出 7 → 整批暂停，收件箱永久卡死 | 属实（读代码 + 新测试复现路径） | ✅ A |
+| 2 | Claude 兜底 `Bash(rg:*)` 可经 `rg --pre` 执行任意程序；Read 不限路径；继承密钥环境变量 | 属实：本机 rg 15.2.0 `rg --pre /bin/sh` 实测执行了脚本 | ✅ A（HOME 改临时目录不采纳：会丢 Claude 登录态） |
+| 3 | 注入测试分 L0 确定性 / L1 真 Claude 权限层 / L2 字幕注入 | L0 合理且免费 | L0 ✅ A；L1/L2 需付费，待批准 |
+| 4 | runs.jsonl 埋点 + v2o stats | llm_log 每次覆盖、格式不一，属实 | B |
+| 5 | 字幕闸门只拒不降级；`sub*.srt` 会混进 agent-reach 文件 | 属实 | ✅ A |
+| 6 | 定标留出验证（交换对照、分层、hy4 第二总体、浅化削弱） | 合理，零额度 | C |
+| 7 | 知识点块级深度指标，预设 AUC ≥0.9 / 误拦 ≤10% | 合理 | C |
+| 8 | 多模型筛选漏斗与样本量 | — | D |
+| 9 | 先统计修订被拒原因再决定第二轮 | 依赖 #4 | B |
+| 10 | 按接缝拆：重复的 to_sec / 块切分 / rg 调用、Finding 结构、退出码常量 | 属实 | D（在 B 之后） |
+
+## 阶段 A 证据
+- #1：`v2o_llm.py` 第二次 400 后发最小探针（同模型同参数、`max_tokens=8`）：探针成功 → 退出 8（只影响本条，`v2o_run.py` 直接走 Claude 重写，失败按普通失败记入收件箱、继续下一条）；探针 400/404 → 7；连不上/5xx/429 → 6。可选 `V2O_LLM_CTX`（token）在起草前按「字符/1.5 + max_tokens」预估，超了直接退出 8、不调网关（网关 `/v1/models` 不报上下文长度，默认关）。
+- #2：Claude 以 `--restricted --permission-prompts none --tools <清单> --allowedTools <清单> Bash(python3 …/finalize.py:*)` 运行；删掉 `Bash(rg:*)`；环境变量剔除名字含 KEY/TOKEN/SECRET/PASSW/COOKIE/CREDENTIAL/AUTH 的（保留 ANTHROPIC_* 等 Claude 自身登录所需）。SKILL.md / REPO.md 里让兜底 Claude 用 rg 查 vault 的说明改为在 `vault_index.txt` 里查。
+- #5：`v2o_fetch.py` 新增 `pick_source`：yt-dlp 字幕 → Agent Reach → ASR，每个来源都过 sanity，不合格降级到下一个，全部不合格才退出 3 并列出各来源原因；yt-dlp 字幕写固定前缀 `sub.ytdlp.*` 且先清旧文件。
+- 测试：ladder 25 → 28（毒药视频不卡收件箱、Claude 工具面/环境/cwd 精确断言、`V2O_LLM_CTX` 预估跳过网关；原「两次 400」用例改为断言探针也 400 才暂停），fetch 8 → 12（截断降级、来源出错跳过、全部不合格逐个报因、无来源）。全部 79 个测试通过。
+- 实跑：XDCnpgTcQMo 用临时缓存重新抓取，产出 `sub.ytdlp.en-US.srt`，transcript 与原缓存逐行一致。

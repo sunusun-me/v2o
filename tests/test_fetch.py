@@ -65,6 +65,39 @@ class AgentReachDrift(unittest.TestCase):
         self.assertEqual([t for t, _ in F.parse_srt(p)], [0, 3725])
 
 
+def srt_file(secs):
+    p = os.path.join(tempfile.mkdtemp(), "x.srt")
+    with open(p, "w") as f:
+        for i, t in enumerate(secs):
+            f.write(f"{i + 1}\n00:{t // 60:02d}:{t % 60:02d},000 --> 00:{t // 60:02d}:{t % 60:02d},900\n第{i}句\n\n")
+    return p
+
+
+class PickSource(unittest.TestCase):  # 第三轮评审 #5：字幕不合格时降级到下一个来源，而不是直接退出
+    def test_truncated_first_source_falls_through(self):
+        short, full = srt_file(range(0, 300, 30)), srt_file(range(0, 1320, 30))
+        lines, kind, lang, why = F.pick_source([("manual", "zh", lambda: short), ("asr", "auto", lambda: full)], 1320)
+        self.assertEqual(kind, "asr")
+        self.assertIsNone(why)
+        self.assertEqual(lines[-1][0], 1290)
+
+    def test_error_and_missing_sources_skipped(self):
+        def boom():
+            raise RuntimeError("下载失败")
+        full = srt_file(range(0, 600, 30))
+        r = F.pick_source([("manual", "zh", lambda: None), ("agent-reach", "zh", boom), ("asr", "auto", lambda: full)], 600)
+        self.assertEqual(r[1], "asr")
+
+    def test_all_bad_reports_each(self):
+        short = srt_file(range(0, 300, 30))
+        lines, kind, lang, why = F.pick_source([("manual", "zh", lambda: short), ("asr", "auto", lambda: short)], 1320)
+        self.assertIsNone(lines)
+        self.assertIn("manual", why); self.assertIn("asr", why)
+
+    def test_nothing_available(self):
+        self.assertIn("没有字幕", F.pick_source([("asr", "auto", lambda: None)], 600)[3])
+
+
 class Transcript(unittest.TestCase):
     def test_parse_srt_and_build(self):
         p = os.path.join(tempfile.mkdtemp(), "a.srt")

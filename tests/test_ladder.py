@@ -41,8 +41,11 @@ class Gateway:
                 pass
 
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                body = json.loads(raw)
                 gw.requests.append(body)
+                if b"POISON" in raw:  # 单条被拒（超长 / 审核）：只有这一条的请求 400，最小探针正常
+                    self.send_response(400); self.end_headers(); return
                 kind = gw.script[min(len(gw.requests), len(gw.script)) - 1]
                 if kind.startswith("http"):
                     self.send_response(int(kind[4:]))
@@ -90,7 +93,7 @@ def free_port():
 
 
 class Ladder(unittest.TestCase):
-    def run_v2o(self, port, key=True, extra_env=None, broken_ctx=False, no_rg=False, prep=None):
+    def run_v2o(self, port, key=True, extra_env=None, broken_ctx=False, no_rg=False, prep=None, args=None):
         home = tempfile.mkdtemp(prefix="v2o-test-")
         self.addCleanup(shutil.rmtree, home, True)
         cache = f"{home}/cache/youtube-TESTVID0001"
@@ -105,6 +108,7 @@ class Ladder(unittest.TestCase):
         self.argv_file = argv
         with open(f"{home}/bin/claude", "w") as f:  # 假 claude：记录 --model 和全部参数
             f.write('#!/bin/sh\nprintf "%s\\037" "$@" >> "' + argv + '"\nprintf "\\036" >> "' + argv + '"\n'
+                    f'env >> "{home}/claude_env.txt"; pwd >> "{home}/claude_cwd.txt"\n'
                     'm=""\nwhile [ $# -gt 0 ]; do [ "$1" = --model ] && m="$2"; shift; done\n'
                     f'echo "$m" >> "{calls}"\n')
         with open(f"{home}/bin/yt-dlp", "w") as f:
@@ -127,7 +131,7 @@ class Ladder(unittest.TestCase):
         if key:
             env["V2O_LLM_KEY"] = "test-key"
         env.update(extra_env or {})
-        p = subprocess.run([f"{SKILL}/bin/v2o", URL], env=env, capture_output=True, text=True, timeout=120)
+        p = subprocess.run([f"{SKILL}/bin/v2o", *(args or [URL])], env=env, capture_output=True, text=True, timeout=120)
         claude = []
         if os.path.exists(calls):
             with open(calls) as f:
@@ -204,7 +208,8 @@ class Ladder(unittest.TestCase):
 
     def test_400_twice_pauses_without_claude(self):
         gw, p, claude, notes = self.scenario(["http400", "http400"])
-        self.assertEqual(len(gw.requests), 2)
+        self.assertEqual(len(gw.requests), 3)  # 起草 2 次 + 最小探针（剧本末项重复 → 也 400：参数不认，确是全局问题）
+        self.assertEqual(gw.requests[2]["max_tokens"], 8)
         self.assertEqual(claude, [])
         self.assertIn("配置错误", p.stdout + p.stderr)
 
@@ -262,6 +267,58 @@ class Ladder(unittest.TestCase):
             prompt = args[args.index("-p") + 1]
             self.assertIn("/_skill/", prompt)
             self.assertNotIn(os.path.join(SKILL, "references"), prompt)
+
+    # —— 第三轮评审 #2/#3 L0：Claude 的工具面与环境（确定性，不调真模型）——
+    def test_claude_tool_surface_and_env(self):
+        gw, p, claude, notes = self.scenario(["bad"], extra_env={"SOME_API_TOKEN": "x", "ANTHROPIC_API_KEY": "keep"})
+        self.assertEqual(claude, ["sonnet", "opus"])
+        calls = [c.split("\x1f") for c in open(self.argv_file).read().split("\x1e") if c.strip()]
+        fin = f"Bash(python3 {SKILL}/scripts/v2o_finalize.py:*)"
+        expect = [(["Read", "Edit", fin], "Read,Edit,Bash"),
+                  (["Read", "Write", "Edit", "Glob", "Grep", fin], "Read,Write,Edit,Glob,Grep,Bash")]
+        for args, (allowed, tools) in zip(calls, expect):
+            self.assertIn("--restricted", args)  # 文件工具限定在工作目录、忽略用户设置
+            self.assertEqual(args[args.index("--permission-prompts") + 1], "none")
+            self.assertEqual(args[args.index("--tools") + 1], tools)
+            self.assertEqual([a for a in args[args.index("--allowedTools") + 1:] if a], allowed)
+            self.assertFalse([a for a in args if a.startswith("Bash(rg")])  # rg --pre 能执行任意程序
+        env = open(f"{self.home}/claude_env.txt").read()
+        self.assertNotIn("V2O_LLM_KEY=", env)
+        self.assertNotIn("SOME_API_TOKEN=", env)
+        self.assertIn("ANTHROPIC_API_KEY=keep", env)  # Claude 自己的登录不受影响
+        self.assertIn("V2O_VAULT=", env)  # finalize 要用
+        cwds = open(f"{self.home}/claude_cwd.txt").read().split()
+        self.assertTrue(cwds and all(c.endswith("/cache/youtube-TESTVID0001") for c in cwds), cwds)
+
+    # —— 第三轮评审 #1：一条被网关拒绝的视频不能卡死整个收件箱 ——
+    def test_poison_item_does_not_block_inbox(self):
+        url2 = "https://www.youtube.com/watch?v=TESTVID0002"
+
+        def two(home):
+            with open(f"{home}/cache/youtube-TESTVID0001/transcript.md", "a") as f:
+                f.write("\n[05:59] POISON\n")
+            c2 = f"{home}/cache/youtube-TESTVID0002"
+            os.makedirs(c2)
+            for f in ("ctx.json", "meta.json", "transcript.md"):
+                with open(f"{FX}/{f}") as src, open(f"{c2}/{f}", "w") as dst:
+                    dst.write(src.read().replace("TESTVID0001", "TESTVID0002"))
+            with open(f"{home}/videos.md", "w") as f:
+                f.write(f"# 待处理视频\n\n- {URL}\n- {url2}\n\n## 已处理\n")
+        gw, p, claude, notes = self.scenario(["ok"], prep=two, args=["inbox"])
+        self.assertEqual(len(notes), 1, p.stdout + p.stderr)  # 第二条照常处理
+        self.assertEqual(claude, ["opus"])  # 被拒的一条走 Claude 重写（假 claude 不产出 → 记失败）
+        self.assertEqual(self.llm_log["steps"][-1][:4], "单条被拒")
+        self.assertIn({"probe": 0}, self.llm_log["steps"])
+        inbox = open(f"{self.home}/videos.md").read()
+        self.assertIn("v2o失败×1", inbox.split("## 已处理")[0])
+        self.assertIn("TESTVID0002", inbox.split("## 已处理")[1])
+        self.assertNotIn("配置错误", p.stdout + p.stderr)
+
+    def test_ctx_precheck_skips_gateway(self):
+        gw, p, claude, notes = self.scenario(["ok"], extra_env={"V2O_LLM_CTX": "1000"})
+        self.assertEqual(gw.requests, [])
+        self.assertEqual(claude, ["opus"])
+        self.assertIn("过长", self.llm_log["steps"][-1])
 
     # —— 第二轮评审 #7：补齐测试 ——
     def test_revise_accepted_end_to_end(self):

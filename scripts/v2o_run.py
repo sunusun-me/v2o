@@ -4,6 +4,7 @@
 用法: v2o_run.py <URL> [关注点] [来源]
 流程: 查重 → 抓取 → 视频默认 hy4（v2o_llm.py）→ 按退出码分流：
       6 网关不可用 / 7 配置错误 / 70 内部错误 → 暂停（不调 Claude）
+      8 这一条被网关拒绝（过长 / 审核）→ Claude 重写，失败只记本条，不卡整批
       2 有稿未过 → Claude 修稿（V2O_REPAIR_MODEL）→ Claude 重写（V2O_MODEL）
       1 无稿 → Claude 重写；仓库链接与 V2O_ENGINE=claude 直接走 Claude
 输出: stdout 一行笔记名；stderr 一行摘要（写给终端）
@@ -12,7 +13,7 @@
 所需环境变量由 bin/v2o 导出：SKILL V2O_VAULT V2O_CACHE V2O_DEDUPE_DIR V2O_ENGINE V2O_MODEL
 V2O_REPAIR_MODEL V2O_GATEWAY_DOWN V2O_VENV_PY V2O_LOG V2O_REFRESH V2O_FORCE V2O_CLAUDE_BUDGET。
 """
-import json, os, shutil, subprocess, sys, time
+import json, os, re, shutil, subprocess, sys, time
 from dataclasses import dataclass
 
 E = os.environ
@@ -102,11 +103,28 @@ def prep_claude(W):
     open(f"{W}/vault_index.txt", "w", encoding="utf-8").write("\n".join(names) + "\n")
 
 
-def claude(W, prompt, model, tools):
-    prep_claude(W)
+SECRET_RE = re.compile(r"KEY|TOKEN|SECRET|PASSW|COOKIE|CREDENTIAL|AUTH", re.I)
+AUTH_KEEP = ("ANTHROPIC_", "CLAUDE_CODE_OAUTH", "AWS_", "GOOGLE_APPLICATION_CREDENTIALS")  # Claude 自己登录可能要用的
+
+
+def claude_env():
+    """给 Claude 子进程的环境：去掉 v2o 网关 key、cookie 等密钥，只留 Claude 自身登录所需（第三轮评审 #2）。"""
+    return {k: v for k, v in E.items() if not SECRET_RE.search(k) or k.startswith(AUTH_KEEP)}
+
+
+def claude_args(W, prompt, model, tools, bash):
+    """--restricted：文件工具限定在工作目录（不给 --add-dir），忽略用户/项目设置，不给未点名的 Bash；
+    --tools 只开列出的内建工具；Bash 只放行 finalize 一条命令；其余需要授权的一律自动拒绝。
+    不放 Bash(rg:*)：rg --pre 能执行任意程序；查双链用 vault_index.txt。"""
     budget = ["--max-budget-usd", E["V2O_CLAUDE_BUDGET"]] if E.get("V2O_CLAUDE_BUDGET") else []
-    # 不给任何 --add-dir：Write/Edit 只能落在工作目录 W；写 vault 只由 finalize 完成（白名单命令）
-    run(["claude", "-p", prompt, "--model", model, "--permission-mode", "acceptEdits", *budget, "--allowedTools", *tools], cwd=W)
+    return ["claude", "-p", prompt, "--model", model, "--restricted", "--permission-mode", "acceptEdits",
+            "--permission-prompts", "none", "--tools", ",".join(tools + ["Bash"]), *budget,
+            "--allowedTools", *tools, f"Bash(python3 {SKILL}/scripts/{bash}:*)"]
+
+
+def claude(W, prompt, model, tools, bash):
+    prep_claude(W)
+    run(claude_args(W, prompt, model, tools, bash), cwd=W, env=claude_env())
 
 
 def pause(why):
@@ -156,17 +174,18 @@ def process(url, focus="", origin=""):
             return pause(f"v2o 内部错误（详情见 {LOG} 末尾），已暂停")
         if lrc == 6 and E.get("V2O_GATEWAY_DOWN", "pause") != "claude":
             return pause(f"网关不可用（{E.get('V2O_LLM_BASE', 'http://127.0.0.1:3002/v1')}），已暂停；启动网关后重跑，或设 V2O_GATEWAY_DOWN=claude 改用 Claude")
+        if lrc == 8:  # 只是这一条被网关拒绝（过长 / 审核）：不暂停整批，直接让 Claude 重写；失败也只记本条
+            say(f"  {engine} 拒绝这一条（字幕过长或内容审核，详情见 {W}/llm_log.json）")
         if lrc == 0 and os.path.exists(f"{W}/result.json"):
             return from_result_json(W)
         if os.path.exists(f"{W}/result.json"):
             os.remove(f"{W}/result.json")
         repair = E.get("V2O_REPAIR_MODEL", "sonnet")
         has_draft = all(os.path.exists(f"{W}/{f}") and os.path.getsize(f"{W}/{f}") for f in ("note.md", "canvas_spec.json"))
-        if repair != "off" and has_draft:
+        if repair != "off" and has_draft and lrc != 8:
             # 第一级兜底：Claude 只修 hy4 的稿子，不重读字幕重写
             say(f"  {engine} 未通过（rc={lrc}），Claude 修稿（{repair}）")
-            claude(W, REPAIR_PROMPT.format(W=W, SKILL=SKILL), repair,
-                   ["Read", "Edit", f"Bash(python3 {SKILL}/scripts/v2o_finalize.py:*)"])
+            claude(W, REPAIR_PROMPT.format(W=W, SKILL=SKILL), repair, ["Read", "Edit"], "v2o_finalize.py")
             if os.path.exists(f"{W}/duplicate.txt"):
                 return dup_result(open(f"{W}/duplicate.txt", encoding="utf-8").read())
             if os.path.exists(f"{W}/result.json"):
@@ -176,8 +195,7 @@ def process(url, focus="", origin=""):
             os.remove(f"{W}/result.json")
 
     prompt = (REPO_PROMPT if kind == "repo" else PROMPT).format(W=W, SKILL=SKILL)
-    claude(W, prompt, E.get("V2O_MODEL", "opus"),
-           ["Read", "Write", "Edit", "Glob", "Grep", "Bash(rg:*)", f"Bash(python3 {SKILL}/scripts/{fin}:*)"])
+    claude(W, prompt, E.get("V2O_MODEL", "opus"), ["Read", "Write", "Edit", "Glob", "Grep"], fin)
     if os.path.exists(f"{W}/duplicate.txt"):
         return dup_result(open(f"{W}/duplicate.txt", encoding="utf-8").read())
     if os.path.exists(f"{W}/result.json"):
