@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""运行记录：每条链接处理到终态时，往 $V2O_CACHE/runs.jsonl 追加一行结构化 JSON（第三轮评审 #4）。
+
+用法:
+  v2o_runs.py stats   [runs.jsonl] [--days N]      漏斗、原因码 top、各阶段耗时、质量漂移（v2o stats 调它）
+  v2o_runs.py backfill <缓存目录> [runs.jsonl]       用现有缓存回灌（source=backfill，只写还没记过的 id）
+  v2o_runs.py revise  <目录>…                       统计 llm_log.json 里修订被守卫拒绝的原因分布
+
+一行记录的字段：ts id url kind status code path stages[{stage,rc,s}] secs
+  sub{kind,lang} duration_sec transcript_chars ytdlp model
+  draft{kp,chars,over,under,ground,coverage} revise{result,guard} fix_rounds tokens_out source
+code 是枚举，未覆盖到的失败一律记 unknown——它的占比就是「不了解的失败」的比例。
+"""
+import collections, glob, json, os, re, statistics, subprocess, sys, time
+
+CODES = {
+    "ok": "成功", "dup": "重复跳过",
+    "fetch_no_subs": "无字幕或字幕不完整", "fetch_download": "下载失败", "fetch_bad_url": "不是有效链接",
+    "fetch_clone": "仓库克隆失败", "fetch_asr": "语音转写中断或失败", "fetch_other": "抓取其他失败",
+    "gateway_down": "网关不可用（暂停）", "config": "网关配置错误（暂停）", "internal": "内部错误（暂停）",
+    "claude_failed": "Claude 兜底后仍未通过", "unknown": "未分类",
+}
+FETCH_CODE = {("video", 3): "fetch_no_subs", ("video", 4): "fetch_download", ("video", 2): "fetch_bad_url",
+              ("repo", 2): "fetch_bad_url", ("repo", 4): "fetch_clone"}
+_YTDLP = None
+
+
+def ytdlp_version():
+    global _YTDLP
+    if _YTDLP is None:
+        try:
+            _YTDLP = subprocess.run(["yt-dlp", "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
+        except Exception:
+            _YTDLP = ""
+    return _YTDLP
+
+
+def from_llm_log(L):
+    """从 v2o_llm 的 llm_log.json 抽出可统计的字段。"""
+    out = {"model": None, "draft": None, "revise": None, "fix_rounds": 0, "tokens_out": 0, "llm_note": None}
+    for c in L.get("calls", []):
+        out["model"] = c.get("model") or out["model"]
+        out["tokens_out"] += ((c.get("usage") or {}).get("completion_tokens") or 0)
+    for s in L.get("steps", []):
+        if isinstance(s, dict):
+            if "draft_lint" in s and isinstance(s.get("stats"), dict):
+                st = s["stats"]
+                out["draft"] = {"kp": st.get("knowledge_points"), "chars": st.get("body_chars"),
+                                "over": st.get("over_n"), "under": st.get("under_n"),
+                                "ground": st.get("ground_n"), "coverage": st.get("coverage")}
+            if "revise" in s:
+                out["revise"] = {"result": s["revise"], "guard": s.get("guard")}
+            if "finalize_round" in s:
+                out["fix_rounds"] = max(out["fix_rounds"], s["finalize_round"])
+        elif isinstance(s, str):
+            out["llm_note"] = s.split(":")[0][:20]
+    return out
+
+
+def base_fields(W):
+    r = {"sub": None, "duration_sec": None, "transcript_chars": None}
+    try:
+        ctx = json.load(open(f"{W}/ctx.json", encoding="utf-8"))
+        r["sub"], r["duration_sec"] = ctx.get("subtitle"), ctx.get("duration_sec")
+    except Exception:
+        pass
+    if os.path.exists(f"{W}/transcript.md"):
+        r["transcript_chars"] = len(open(f"{W}/transcript.md", encoding="utf-8", errors="replace").read())
+    try:
+        r.update(from_llm_log(json.load(open(f"{W}/llm_log.json", encoding="utf-8"))))
+    except Exception:
+        pass
+    return r
+
+
+def record(runs_file, **kw):
+    """追加一行；任何异常都吞掉并返回 False——记录失败不能影响处理本身。"""
+    try:
+        W = kw.pop("W", "") or ""
+        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "id": os.path.basename(W.rstrip("/")) if W else None}
+        if W and os.path.isdir(W):
+            rec.update(base_fields(W))
+        rec.update(kw)
+        rec.setdefault("code", "unknown")
+        if rec["code"] not in CODES:
+            rec["code"] = "unknown"
+        rec["ytdlp"] = ytdlp_version()
+        os.makedirs(os.path.dirname(runs_file) or ".", exist_ok=True)
+        with open(runs_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return True
+    except Exception as e:
+        print(f"v2o_runs: 记录失败 {type(e).__name__}: {e}", file=sys.stderr)
+        return False
+
+
+def load(path, days=None):
+    rows = []
+    if not os.path.exists(path):
+        return rows
+    cut = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - days * 86400)) if days else ""
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.readlines()
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("ts", "") >= cut:
+            rows.append(r)
+    return rows
+
+
+def stats(rows):
+    """返回给人看的多行文本。"""
+    if not rows:
+        return "还没有运行记录。"
+    out = []
+    live = [r for r in rows if r.get("source") != "backfill"]
+    out.append(f"记录 {len(rows)} 条（实跑 {len(live)}，回灌 {len(rows) - len(live)}），"
+               f"{rows[0].get('ts', '')[:10]} → {rows[-1].get('ts', '')[:10]}")
+    c = collections.Counter(r.get("code", "unknown") for r in rows)
+    out.append("\n原因码：")
+    for k, n in c.most_common():
+        out.append(f"  {n:4d}  {n / len(rows):5.1%}  {k:15s} {CODES.get(k, '')}")
+    ok = [r for r in rows if r.get("code") == "ok"]
+    if ok:
+        p = collections.Counter(r.get("path") or "?" for r in ok)
+        out.append("\n成功路径：" + "，".join(f"{k} {n}" for k, n in p.most_common()))
+    st = collections.defaultdict(list)
+    for r in live:
+        for s in r.get("stages") or []:
+            st[s["stage"]].append(s)
+    if st:
+        out.append("\n阶段（实跑）：      次数  非零退出  中位耗时")
+        for k in ("dedupe", "fetch", "hy4", "claude_repair", "claude_rewrite"):
+            if k in st:
+                v = st[k]
+                out.append(f"  {k:16s} {len(v):5d}  {sum(1 for s in v if s.get('rc')):7d}  "
+                           f"{statistics.median(s.get('s', 0) for s in v):6.0f}s")
+    rv = collections.Counter((r.get("revise") or {}).get("result") for r in rows if r.get("revise"))
+    if rv:
+        out.append("\n修订：" + "，".join(f"{k} {n}" for k, n in rv.items()))
+    dr = [r for r in ok if r.get("draft")]
+    if len(dr) >= 6:  # 质量漂移：最近一半 vs 之前一半的中位数（同 ID 模型被悄悄换实现时最先在这里露头）
+        h = len(dr) // 2
+        out.append("\n初稿质量（前一半 → 后一半，中位数）：")
+        for k, lab in (("kp", "知识点"), ("chars", "字数"), ("ground", "事实问题"), ("under", "覆盖问题")):
+            a = [r["draft"][k] for r in dr[:h] if r["draft"].get(k) is not None]
+            b = [r["draft"][k] for r in dr[h:] if r["draft"].get(k) is not None]
+            if a and b:
+                ma, mb = statistics.median(a), statistics.median(b)
+                flag = "  ⚠️ 偏移 >30%" if ma and abs(mb - ma) / ma > 0.3 else ""
+                out.append(f"  {lab}: {ma:g} → {mb:g}{flag}")
+    models = collections.Counter(r.get("model") for r in rows if r.get("model"))
+    if len(models) > 1:
+        out.append("\n网关返回的模型：" + "，".join(f"{k} {n}" for k, n in models.most_common()))
+    return "\n".join(out)
+
+
+def backfill(cache, path):
+    seen = {r.get("id") for r in load(path)}
+    n = 0
+    for W in sorted(glob.glob(f"{cache}/*/")):
+        W = W.rstrip("/")
+        vid = os.path.basename(W)
+        if vid in seen or vid.startswith("."):
+            continue
+        kind = "repo" if vid.startswith("github-") else "video"
+        if os.path.exists(f"{W}/result.json"):
+            try:
+                res = json.load(open(f"{W}/result.json", encoding="utf-8"))
+            except ValueError:
+                res = {}
+            eng = res.get("engine") or ""
+            path_ = ("hy4+claude_repair" if "修稿" in eng else "hy4" if eng else "claude_rewrite")
+            code = "ok"
+        elif os.path.exists(f"{W}/transcript.md") or os.path.exists(f"{W}/repomap.md"):
+            code, path_ = "unknown", None  # 抓到了但没有结果：当时为什么停下已无从得知
+        else:  # 按留下的痕迹推断当时停在哪一步
+            files = [f for f in os.listdir(W) if not f.startswith(".")]
+            if not files:
+                code = "fetch_download"   # 连元数据都没拿到
+            elif any(f.startswith("audio.") or f == "asr" for f in files):
+                code = "fetch_asr"        # 下了音频但没转写完
+            elif files == ["meta.json"]:
+                code = "fetch_no_subs"    # 有元数据、没字幕
+            else:
+                code = "fetch_other"
+            path_ = None
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(os.path.getmtime(W)))
+        if record(path, W=W, kind=kind, code=code, path=path_, status="ok" if code == "ok" else "fail",
+                  source="backfill", ts=ts):
+            n += 1
+    return n
+
+
+GUARD_KEYS = ("ts_keep", "link_keep", "kp_keep", "num_keep")
+
+
+def revise_report(dirs):
+    """修订被拒原因：硬保留哪一项不达标，还是「没有改善」。"""
+    acc = rej = 0
+    why = collections.Counter()
+    for d in dirs:
+        for p in glob.glob(f"{d}/**/llm_log.json", recursive=True):
+            try:
+                L = json.load(open(p, encoding="utf-8"))
+            except ValueError:
+                continue
+            for s in L.get("steps", []):
+                if not (isinstance(s, dict) and "revise" in s):
+                    continue
+                if s["revise"] == "accepted":
+                    acc += 1; continue
+                if s["revise"] != "rejected":
+                    why[f"其他:{s['revise']}"] += 1; continue
+                rej += 1
+                g = s.get("guard") or {}
+                hard = [k for k in GUARD_KEYS if isinstance(g.get(k), (int, float)) and g[k] < {"ts_keep": .95, "link_keep": .9, "kp_keep": .9, "num_keep": .95}[k]]
+                if isinstance(g.get("chars"), list) and len(g["chars"]) == 2 and g["chars"][1] < min(1500, .6 * g["chars"][0]):
+                    hard.append("chars")
+                for k in hard:
+                    why[f"硬保留:{k}"] += 1
+                if not hard and any(k not in g for k in GUARD_KEYS):
+                    why["旧日志缺守卫字段，无法判定"] += 1
+                elif not hard:
+                    why["没有改善/改善不足"] += 1
+    lines = [f"修订 {acc + rej} 次：采纳 {acc}，拒绝 {rej}"]
+    for k, n in why.most_common():
+        lines.append(f"  {n:4d}  {k}")
+    return "\n".join(lines)
+
+
+def main():
+    a = sys.argv[1:]
+    cache = os.path.expanduser(os.environ.get("V2O_CACHE", "~/.cache/v2o"))
+    if not a:
+        print(__doc__); sys.exit(2)
+    if a[0] == "stats":
+        days = None
+        if "--days" in a:
+            i = a.index("--days"); days = float(a[i + 1]); del a[i:i + 2]
+        print(stats(load(a[1] if len(a) > 1 else f"{cache}/runs.jsonl", days)))
+    elif a[0] == "backfill":
+        n = backfill(a[1], a[2] if len(a) > 2 else f"{a[1]}/runs.jsonl")
+        print(f"回灌 {n} 条")
+    elif a[0] == "revise":
+        print(revise_report(a[1:]))
+    else:
+        print(__doc__); sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

@@ -16,6 +16,9 @@ V2O_REPAIR_MODEL V2O_GATEWAY_DOWN V2O_VENV_PY V2O_LOG V2O_REFRESH V2O_FORCE V2O_
 import json, os, re, shutil, subprocess, sys, time
 from dataclasses import dataclass
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import v2o_runs as runs  # noqa: E402
+
 E = os.environ
 SKILL = E.get("SKILL") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG = E.get("V2O_LOG") or os.path.expanduser("~/Library/Logs/v2o.log")
@@ -57,6 +60,15 @@ class Result:
     name: str = ""
     why: str = ""
     summary: str = ""
+    code: str = "unknown"  # v2o_runs.CODES 里的原因码
+    path: str = ""       # 成功时走的路径：hy4 / hy4+claude_repair / claude_rewrite
+
+
+TRACE = {"stages": [], "W": "", "kind": ""}  # 本次处理的阶段轨迹，main() 结束时写进 runs.jsonl
+
+
+def stage(name, rc, t0):
+    TRACE["stages"].append({"stage": name, "rc": rc, "s": round(time.time() - t0, 1)})
 
 
 def say(msg):
@@ -79,10 +91,10 @@ def dup_result(text):
     name = os.path.basename(path)
     name = name[:-3] if name.endswith(".md") else name
     say(f"⚠️ 重复，已跳过：{name}（{why}）。要重做请加 --force")
-    return Result("dup", name=name)
+    return Result("dup", name=name, code="dup")
 
 
-def from_result_json(W, engine=None):
+def from_result_json(W, engine=None, path="hy4"):
     r = json.load(open(f"{W}/result.json", encoding="utf-8"))
     if engine:
         r["engine"] = engine
@@ -90,7 +102,7 @@ def from_result_json(W, engine=None):
     s = r.get("summary") or f'{r["points"]} 个知识点 · 待核实 {r["unverified"]} · 警告 {r["warnings"]}'
     if r.get("engine"):
         s += f' · {r["engine"]}'
-    return Result("ok", name=r["name"], summary=s)
+    return Result("ok", name=r["name"], summary=s, code="ok", path=path)
 
 
 def prep_claude(W):
@@ -122,19 +134,21 @@ def claude_args(W, prompt, model, tools, bash):
             "--allowedTools", *tools, f"Bash(python3 {SKILL}/scripts/{bash}:*)"]
 
 
-def claude(W, prompt, model, tools, bash):
+def claude(W, prompt, model, tools, bash, tag):
     prep_claude(W)
-    run(claude_args(W, prompt, model, tools, bash), cwd=W, env=claude_env())
+    t0 = time.time()
+    rc, _ = run(claude_args(W, prompt, model, tools, bash), cwd=W, env=claude_env())
+    stage(tag, rc, t0)
 
 
-def pause(why):
+def pause(why, code):
     say(f"⏸ {why}")
-    return Result("paused", why=why)
+    return Result("paused", why=why, code=code)
 
 
-def fail(why):
+def fail(why, code="unknown"):
     say(f"✗ {why}")
-    return Result("fail", why=why)
+    return Result("fail", why=why, code=code)
 
 
 def process(url, focus="", origin=""):
@@ -142,16 +156,22 @@ def process(url, focus="", origin=""):
     fetch, fin, need = (("r2o_fetch.py", "r2o_finalize.py", "repomap.md") if kind == "repo"
                         else ("v2o_fetch.py", "v2o_finalize.py", "transcript.md"))
     say(f"▶ {url} " + (f"（关注：{focus}）" if focus else ""))
+    TRACE["kind"] = kind
     env = dict(E, V2O_LINK_ONLY="1" if origin == "series" else "")
     if not E.get("V2O_FORCE"):
+        t0 = time.time()
         rc, out = run(["python3", f"{SKILL}/scripts/v2o_dedupe.py", url, E.get("V2O_DEDUPE_DIR") or VAULT], env=env)
+        stage("dedupe", rc, t0)
         if out.strip():
             return dup_result(out)
     refresh = ["--refresh"] if E.get("V2O_REFRESH") else []
+    t0 = time.time()
     rc, out = run(["python3", f"{SKILL}/scripts/{fetch}", url, "--focus", focus, *refresh], env=env)
+    stage("fetch", rc, t0)
     W = (out.strip().splitlines() or [""])[-1]
+    TRACE["W"] = W if os.path.isdir(W) else ""
     if rc != 0 or not os.path.isfile(f"{W}/{need}"):
-        return fail(FETCH_WHY.get((kind, rc), f"抓取失败 rc={rc}"))
+        return fail(FETCH_WHY.get((kind, rc), f"抓取失败 rc={rc}"), runs.FETCH_CODE.get((kind, rc), "fetch_other"))
     for f in ("result.json", "duplicate.txt"):
         if os.path.exists(f"{W}/{f}"):
             os.remove(f"{W}/{f}")
@@ -165,15 +185,17 @@ def process(url, focus="", origin=""):
     if kind == "video" and engine != "claude":
         say(f"  引擎：{engine}（{LLM_MODEL}）")
         tty = "/dev/tty" if sys.stderr.isatty() else ""
+        t0 = time.time()
         lrc, _ = run([E.get("V2O_VENV_PY") or "python3", f"{SKILL}/scripts/v2o_llm.py", W], env=dict(E, V2O_TTY=tty))
+        stage("hy4", lrc, t0)
         if os.path.exists(f"{W}/duplicate.txt"):
             return dup_result(open(f"{W}/duplicate.txt", encoding="utf-8").read())
         if lrc == 7:  # 配置错误：回退 Claude 也只会每条都烧额度
-            return pause(f"hy4 网关配置错误（缺 key、鉴权失败、模型不存在或参数不认，详情见 {W}/llm_log.json），已暂停；修好 ~/.config/v2o 里的配置后重跑")
+            return pause(f"hy4 网关配置错误（缺 key、鉴权失败、模型不存在或参数不认，详情见 {W}/llm_log.json），已暂停；修好 ~/.config/v2o 里的配置后重跑", "config")
         if lrc == 70:  # 内部错误：不是模型没出稿，回退 Claude 解决不了
-            return pause(f"v2o 内部错误（详情见 {LOG} 末尾），已暂停")
+            return pause(f"v2o 内部错误（详情见 {LOG} 末尾），已暂停", "internal")
         if lrc == 6 and E.get("V2O_GATEWAY_DOWN", "pause") != "claude":
-            return pause(f"网关不可用（{E.get('V2O_LLM_BASE', 'http://127.0.0.1:3002/v1')}），已暂停；启动网关后重跑，或设 V2O_GATEWAY_DOWN=claude 改用 Claude")
+            return pause(f"网关不可用（{E.get('V2O_LLM_BASE', 'http://127.0.0.1:3002/v1')}），已暂停；启动网关后重跑，或设 V2O_GATEWAY_DOWN=claude 改用 Claude", "gateway_down")
         if lrc == 8:  # 只是这一条被网关拒绝（过长 / 审核）：不暂停整批，直接让 Claude 重写；失败也只记本条
             say(f"  {engine} 拒绝这一条（字幕过长或内容审核，详情见 {W}/llm_log.json）")
         if lrc == 0 and os.path.exists(f"{W}/result.json"):
@@ -185,29 +207,34 @@ def process(url, focus="", origin=""):
         if repair != "off" and has_draft and lrc != 8:
             # 第一级兜底：Claude 只修 hy4 的稿子，不重读字幕重写
             say(f"  {engine} 未通过（rc={lrc}），Claude 修稿（{repair}）")
-            claude(W, REPAIR_PROMPT.format(W=W, SKILL=SKILL), repair, ["Read", "Edit"], "v2o_finalize.py")
+            claude(W, REPAIR_PROMPT.format(W=W, SKILL=SKILL), repair, ["Read", "Edit"], "v2o_finalize.py", "claude_repair")
             if os.path.exists(f"{W}/duplicate.txt"):
                 return dup_result(open(f"{W}/duplicate.txt", encoding="utf-8").read())
             if os.path.exists(f"{W}/result.json"):
-                return from_result_json(W, engine=f"{LLM_MODEL}+claude-{repair}-修稿")
+                return from_result_json(W, engine=f"{LLM_MODEL}+claude-{repair}-修稿", path="hy4+claude_repair")
         say(f"  {engine} 未通过（rc={lrc}，详情见 {W}/llm_log.json），回退 Claude 重写（{E.get('V2O_MODEL', 'opus')}）")
         if os.path.exists(f"{W}/result.json"):
             os.remove(f"{W}/result.json")
 
     prompt = (REPO_PROMPT if kind == "repo" else PROMPT).format(W=W, SKILL=SKILL)
-    claude(W, prompt, E.get("V2O_MODEL", "opus"), ["Read", "Write", "Edit", "Glob", "Grep"], fin)
+    claude(W, prompt, E.get("V2O_MODEL", "opus"), ["Read", "Write", "Edit", "Glob", "Grep"], fin, "claude_rewrite")
     if os.path.exists(f"{W}/duplicate.txt"):
         return dup_result(open(f"{W}/duplicate.txt", encoding="utf-8").read())
     if os.path.exists(f"{W}/result.json"):
-        return from_result_json(W)
-    return fail(f"提炼/校验未通过，见 {LOG}")
+        return from_result_json(W, path="claude_rewrite")
+    return fail(f"提炼/校验未通过，见 {LOG}", "claude_failed")
 
 
 def main():
     if len(sys.argv) < 2:
         print(__doc__); sys.exit(2)
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
-    r = process(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "", sys.argv[3] if len(sys.argv) > 3 else "")
+    t0 = time.time()
+    url = sys.argv[1]
+    r = process(url, sys.argv[2] if len(sys.argv) > 2 else "", sys.argv[3] if len(sys.argv) > 3 else "")
+    if E.get("V2O_RUNS", "1") != "0":  # 结构化运行记录，v2o stats 读它
+        runs.record(f"{CACHE}/runs.jsonl", W=TRACE["W"], url=url, kind=TRACE["kind"], status=r.status, code=r.code,
+                    path=r.path or None, stages=TRACE["stages"], secs=round(time.time() - t0, 1), source="live")
     if r.why:
         open(f"{CACHE}/.why", "w", encoding="utf-8").write(r.why + "\n")
     if r.name:

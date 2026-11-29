@@ -145,6 +145,10 @@ class Ladder(unittest.TestCase):
                 self.llm_log = json.load(f)
         return p, claude, notes
 
+    def runs(self):
+        p = f"{self.home}/cache/runs.jsonl"
+        return [json.loads(l) for l in open(p)] if os.path.exists(p) else []
+
     def scenario(self, script, **kw):
         gw = Gateway(script)
         self.addCleanup(gw.close)
@@ -157,6 +161,12 @@ class Ladder(unittest.TestCase):
         self.assertEqual(claude, [])
         self.assertEqual(len(notes), 1)
         self.assertEqual(gw.requests[0].get("reasoning_effort"), "none")  # 默认关推理
+        r, = self.runs()  # 第三轮评审 #4：每条链接一行结构化记录
+        self.assertEqual((r["code"], r["path"], r["status"]), ("ok", "hy4", "ok"))
+        self.assertEqual([s["stage"] for s in r["stages"]], ["dedupe", "fetch", "hy4"])
+        self.assertEqual(r["id"], "youtube-TESTVID0001")
+        self.assertEqual(r["sub"], {"lang": "zh", "kind": "manual"})
+        self.assertIsNotNone(r["draft"]["kp"])
 
     def test_runaway_then_ok_retries_without_reasoning(self):
         gw, p, claude, notes = self.scenario(["runaway", "ok"], extra_env={"V2O_LLM_REASONING": "retry"})
@@ -180,6 +190,7 @@ class Ladder(unittest.TestCase):
         gw, p, claude, notes = self.scenario(["http401"])
         self.assertEqual(claude, [])
         self.assertIn("配置错误", p.stdout + p.stderr)
+        self.assertEqual(self.runs()[0]["code"], "config")
 
     def test_gateway_5xx_pauses_without_claude(self):
         gw, p, claude, notes = self.scenario(["http500"])
@@ -190,11 +201,16 @@ class Ladder(unittest.TestCase):
         p, claude, notes = self.run_v2o(free_port())
         self.assertEqual(claude, [])
         self.assertIn("网关不可用", p.stdout + p.stderr)
+        self.assertEqual(self.runs()[0]["code"], "gateway_down")
 
     def test_bad_draft_goes_sonnet_then_opus(self):
         gw, p, claude, notes = self.scenario(["bad"])  # 起草 + 2 轮修错都给坏稿
         self.assertEqual(len(gw.requests), 3)
         self.assertEqual(claude, ["sonnet", "opus"])  # 假 claude 什么都不修，所以两级都会走到
+        r, = self.runs()
+        self.assertEqual(r["code"], "claude_failed")
+        self.assertEqual([(s["stage"], s["rc"]) for s in r["stages"]][2:], [("hy4", 2), ("claude_repair", 0), ("claude_rewrite", 0)])
+        self.assertEqual(r["fix_rounds"], 2)
 
     # —— 第二轮评审 #1：错误分类 ——
     def test_404_model_missing_pauses_without_claude(self):
@@ -313,6 +329,10 @@ class Ladder(unittest.TestCase):
         self.assertIn("v2o失败×1", inbox.split("## 已处理")[0])
         self.assertIn("TESTVID0002", inbox.split("## 已处理")[1])
         self.assertNotIn("配置错误", p.stdout + p.stderr)
+        r1, r2 = self.runs()
+        self.assertEqual(r1["code"], "claude_failed")
+        self.assertIn(("hy4", 8), [(s["stage"], s["rc"]) for s in r1["stages"]])
+        self.assertEqual((r2["code"], r2["id"]), ("ok", "youtube-TESTVID0002"))
 
     def test_ctx_precheck_skips_gateway(self):
         gw, p, claude, notes = self.scenario(["ok"], extra_env={"V2O_LLM_CTX": "1000"})
@@ -353,6 +373,7 @@ class Ladder(unittest.TestCase):
         self.assertEqual(claude, [])
         self.assertIn("重复", p.stdout + p.stderr)
         self.assertEqual(len(notes), 1)  # 没有另存新笔记
+        self.assertEqual(self.runs()[0]["code"], "dup")
 
     def test_stale_lock_is_reclaimed(self):
         def stale(home):  # 上次被 kill -9 留下的锁：记录的进程已不存在
