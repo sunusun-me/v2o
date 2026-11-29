@@ -31,7 +31,7 @@ import json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from v2o_lint import body_of, kp_titles, links, lint, load_work, num_values, trim_links  # noqa: E402
+from v2o_lint import body_of, fix_title, kp_titles, links, lint, load_work, num_values, trim_links  # noqa: E402
 from v2o_ui import ui  # noqa: E402
 
 def envnum(name, default, cast=float):
@@ -453,6 +453,12 @@ def main():
             write(W, note, cj)
             log["steps"].append({"fix_canvas": cfix, "round": rnd})
             ui.line(f"  ✓ Canvas 整理  {'、'.join(cfix)}")
+        note2, tfix = fix_title(note)
+        if tfix:
+            note = note2
+            write(W, note, cj)
+            log["steps"].append({"fix_title": list(tfix), "round": rnd})
+            ui.line(f"  ✓ 标题整理  叙事类统一以「叙事拆解」结尾")
         note2, dropped = trim_links(note, keep)
         if dropped:
             note = note2

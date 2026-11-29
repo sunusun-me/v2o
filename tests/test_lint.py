@@ -4,7 +4,7 @@ import json, os, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
-from v2o_lint import cites, ground, kp_chars_median, under  # noqa: E402
+from v2o_lint import cites, fix_title, ground, kp_chars_median, under  # noqa: E402
 
 CTX = {"title": "Spanda Kārikā 精读", "channel": "snowsir", "description": ""}
 
@@ -151,6 +151,38 @@ class Coverage(unittest.TestCase):  # 阶段 D：用 37 篇 Claude 笔记定标�
         # 「-**[[甲]]**：一二三」14 字、「-**乙**：四五」9 字（链接里的 URL 随时间戳一起去掉）
         self.assertEqual(kp_chars_median("- **[[甲]]**：一二三 [01:00](https://x.com/?t=60)\n- **乙**：四五 [02:00]\n"), 11.5)
         self.assertIsNone(kp_chars_median("- **甲**：没有时间戳的块不计\n"))
+
+
+def narr(title, disclaimer=True):
+    d = "（以下均为琼斯的说法，不是已核实事实）\n" if disclaimer else ""
+    return f'---\ntitle: "{title}"\naliases: ["x"]\n---\n\n# {title}\n\n## 核心论点\n{d}1. 某说法 [01:00]\n'
+
+
+class FixTitle(unittest.TestCase):  # 叙事类标题统一以「叙事拆解」结尾（实测 hy4 只有 3/7 合规）
+    def check(self, old, new):
+        note, ch = fix_title(narr(old))
+        self.assertEqual(ch, (old, new))
+        self.assertIn(f'title: "{new}"', note)
+        self.assertIn(f"\n# {new}\n", note)
+
+    def test_trailing_narrative(self):
+        self.check("地球守卫与外星寄生体：阿罗巴·琼斯说法中的全球控制叙事", "地球守卫与外星寄生体：阿罗巴·琼斯说法中的全球控制叙事拆解")
+
+    def test_said_summary(self):
+        self.check("星体投射与数字控制国家：阿罗巴·琼斯阵营的说法整理", "星体投射与数字控制国家：阿罗巴·琼斯阵营说法的叙事拆解")
+
+    def test_full_account(self):
+        self.check("星体投射组织地球守卫叙事：全球控制与外星入侵的完整说法", "星体投射组织地球守卫叙事：全球控制与外星入侵说法的叙事拆解")
+
+    def test_plain_title_appended(self):
+        self.check("撒旦接收器：星体投射小组战报", "撒旦接收器：星体投射小组战报的叙事拆解")
+
+    def test_already_ok_or_not_narrative_untouched(self):
+        for t in ("撒旦接收器：琼斯说法的叙事拆解", "地球守卫叙事拆解：撒旦接收器与全球控制叙事"):
+            ok = narr(t)
+            self.assertEqual(fix_title(ok), (ok, None))
+        biz = narr("低启动成本转售生意：从 70 美元到月销 1.5 万美元", disclaimer=False)
+        self.assertEqual(fix_title(biz), (biz, None))
 
 
 if __name__ == "__main__":

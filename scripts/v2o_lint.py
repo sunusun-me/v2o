@@ -174,6 +174,28 @@ def links(note):
     return list(dict.fromkeys(m.strip() for m in re.findall(r"\[\[([^\]|#]+)", body_of(note))))
 
 
+NARRATIVE_MARK = re.compile(r"不是已核实的?事实")
+
+
+def fix_title(note):
+    """叙事类笔记（正文有「……的说法，不是已核实事实」免责声明）的标题统一以「叙事拆解」结尾。
+    hy4 能判对类型（写了免责声明），但标题常写成「……叙事」「……说法整理」：实测 7 次里只有 3 次合规，
+    提示词加了「必须以『的叙事拆解』结尾」后反而 0/3，所以改为确定性补齐。返回 (新笔记, (旧标题, 新标题) 或 None)。"""
+    if not note.startswith("---") or not NARRATIVE_MARK.search(body_of(note)):
+        return note, None
+    m = re.search(r'^title:[ \t]*("?)(.+?)\1[ \t]*$', note, re.M)
+    if not m or "叙事拆解" in m[2]:  # 已在标题任意位置出现就不动，避免「叙事拆解：……叙事拆解」
+        return note, None
+    old = m[2]
+    if old.endswith("叙事"):
+        new = old + "拆解"
+    else:
+        new = re.sub(r"的?(完整)?说法(整理|梳理|汇总|全记录)?$", "说法", old) + "的叙事拆解"
+    note = note[:m.start(2)] + new + note[m.end(2):]
+    note = re.sub(r"^# " + re.escape(old) + r"[ \t]*$", lambda _: "# " + new, note, count=1, flags=re.M)
+    return note, (old, new)
+
+
 def trim_links(note, keep=()):
     """双链超过 LINKS_MAX 时确定性裁剪到 LINKS_KEEP。优先级：「相关笔记」节和 keep（vault 已有笔记）
     → 知识点标题里的链接（按出现顺序）→ 其余（按出现顺序）。超出的去掉 [[ ]]，只留文字。
