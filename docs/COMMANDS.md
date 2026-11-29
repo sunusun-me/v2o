@@ -49,8 +49,7 @@ GitHub 仓库链接会自动生成源码解读：总览 + 模块笔记互链 + �
 
 | 命令 | 作用 |
 |---|---|
-| `v2o publish [--dry-run] [--yes] [-m 说明] [--prune]` | 同步到 GitHub |
-| `v2o -p ...` | 同上，`-p` 是 `publish` 的缩写 |
+| `v2o publish\|-p [--dry-run] [--yes] [-m 说明] [--prune]` | 同步到 GitHub |
 
 流程：临时克隆 → 复制改动 → 敏感信息扫描 → 运行全部测试 → 普通 `push`。
 
@@ -87,17 +86,28 @@ GitHub 仓库链接会自动生成源码解读：总览 + 模块笔记互链 + �
 
 ## 环境变量
 
+以下名字均已对照源码核对（`bin/v2o`、`scripts/*.py`、`tests/*.py`）。
+
 | 变量 | 作用 |
 |---|---|
+| `V2O_CONFIG` | 配置文件路径，默认 `~/.config/v2o/config.sh` |
 | `V2O_VAULT` | Obsidian vault 路径（查重默认范围） |
 | `V2O_DEDUPE_DIR` | 查重目录，优先于 `V2O_VAULT` |
 | `V2O_INBOX` | 收件箱文件 |
-| `V2O_CREATORS` | 博主名录（Markdown，每行一个链接） |
-| `V2O_CACHE` | 缓存与运行日志目录 |
+| `V2O_CREATORS` | 博主名录（`v2o -s` 检查的链接） |
+| `V2O_SERIES_STATE` | 合集状态文件，默认 `~/.config/v2o/series.json` |
+| `V2O_CACHE` | 缓存与运行日志目录（`runs.jsonl` 在此） |
 | `V2O_SLEEP` | 每条之间的等待秒数 |
+| `V2O_FORCE` | 等同 `--force` |
 | `V2O_COOKIES_BROWSER` | 登录浏览器，用于会员 / 私享视频 |
+| `V2O_COOKIES_FILE` | Netscape 格式的 cookie 文件（B 站 SESSDATA 从这里读） |
+| `V2O_ENGINE` | 起草引擎，默认 `hy4`；设为 `claude` 切换兜底 |
+| `V2O_MODEL` | 起草模型名 |
+| `V2O_GATEWAY_DIR` | hy4 网关目录 |
 | `V2O_PUBLISH_REPO` / `V2O_PUBLISH_BRANCH` | `publish` 的仓库与分支（默认 sunusun-me/v2o、main） |
 | `V2O_PUBLISH_EXCLUDE` | `publish` 额外跳过的文件名，逗号分隔 |
+
+`V2O_LLM_*`（密钥、地址、推理模式等）属于模型接入细节，密钥请放在 `V2O_LLM_KEY_FILE` 指向的文件里，不要写进文档或仓库。
 
 ## 常见用法
 
