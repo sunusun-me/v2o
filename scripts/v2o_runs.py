@@ -146,25 +146,45 @@ def stats(rows):
     rv = collections.Counter((r.get("revise") or {}).get("result") for r in rows if r.get("revise"))
     if rv:
         out.append("\n修订：" + "，".join(f"{k} {n}" for k, n in rv.items()))
-    # 质量漂移：只比实跑（回灌数据来自旧版本，混进来会误报）；每半至少 DRIFT_MIN 条；
-    # 相对变化 >30% 且绝对变化够大才告警（0.5→0 这种小数不算）
-    dr = [r for r in ok if r.get("draft") and r.get("source") != "backfill"]
-    if len(dr) < 2 * DRIFT_MIN:
-        out.append(f"\n初稿质量漂移：实跑成功 {len(dr)} 条，满 {2 * DRIFT_MIN} 条后开始比较")
-    else:
-        h = len(dr) // 2
-        out.append(f"\n初稿质量（实跑，前 {h} 条 → 后 {len(dr) - h} 条，中位数）：")
-        for k, lab, min_abs in (("kp", "知识点", 3), ("chars", "字数", 1000), ("ground", "事实问题", 2), ("under", "覆盖问题", 1)):
-            a = [r["draft"][k] for r in dr[:h] if r["draft"].get(k) is not None]
-            b = [r["draft"][k] for r in dr[h:] if r["draft"].get(k) is not None]
-            if a and b:
-                ma, mb = statistics.median(a), statistics.median(b)
-                flag = "  ⚠️ 偏移" if abs(mb - ma) >= min_abs and (not ma or abs(mb - ma) / ma > 0.3) else ""
-                out.append(f"  {lab}: {ma:g} → {mb:g}{flag}")
+    out += drift(ok)
     models = collections.Counter(r.get("model") for r in rows if r.get("model"))
     if len(models) > 1:
         out.append("\n网关返回的模型：" + "，".join(f"{k} {n}" for k, n in models.most_common()))
     return "\n".join(out)
+
+
+DRIFT_BUCKETS = ((0, 30, "<30 分钟"), (30, 90, "30–90 分钟"), (90, 10 ** 6, "≥90 分钟"))
+DRIFT_METRICS = (  # (名字, 取值函数, 绝对变化下限)：用密度而不是总数，长短视频才可比
+    ("知识点/分钟", lambda r, m: r["draft"]["kp"] / m if r["draft"].get("kp") is not None else None, 0.15),
+    ("字/知识点", lambda r, m: r["draft"]["chars"] / r["draft"]["kp"] if r["draft"].get("kp") and r["draft"].get("chars") else None, 60),
+    ("事实问题/小时", lambda r, m: r["draft"]["ground"] / m * 60 if r["draft"].get("ground") is not None else None, 2),
+)
+
+
+def drift(ok):
+    """质量漂移（第四轮评审 #3）：只比实跑；按时长分桶；每桶前后两半各至少 DRIFT_MIN 条才比较；
+    指标用密度；相对变化 >30% 且绝对变化够大才告警。返回输出行。"""
+    rows = [r for r in ok if r.get("draft") and r.get("source") != "backfill" and r.get("duration_sec")]
+    out, compared = [], False
+    for lo, hi, lab in DRIFT_BUCKETS:
+        b = [r for r in rows if lo <= r["duration_sec"] / 60 < hi]
+        if len(b) < 2 * DRIFT_MIN:
+            continue
+        compared = True
+        h = len(b) // 2
+        out.append(f"\n初稿质量漂移 · {lab}（前 {h} 条 → 后 {len(b) - h} 条，中位数）：")
+        for name, f, min_abs in DRIFT_METRICS:
+            va = [x for x in (f(r, r["duration_sec"] / 60) for r in b[:h]) if x is not None]
+            vb = [x for x in (f(r, r["duration_sec"] / 60) for r in b[h:]) if x is not None]
+            if va and vb:
+                ma, mb = statistics.median(va), statistics.median(vb)
+                flag = "  ⚠️ 偏移" if abs(mb - ma) >= min_abs and (not ma or abs(mb - ma) / ma > 0.3) else ""
+                out.append(f"  {name}: {ma:.2f} → {mb:.2f}{flag}")
+    if not compared:
+        n = collections.Counter(lab for r in rows for lo, hi, lab in DRIFT_BUCKETS if lo <= r["duration_sec"] / 60 < hi)
+        out.append(f"\n初稿质量漂移：按时长分桶，每桶满 {2 * DRIFT_MIN} 条实跑才比较（现在 " +
+                   ("、".join(f"{k} {v}" for k, v in n.items()) or "0 条") + "）")
+    return out
 
 
 def backfill(cache, path):

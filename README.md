@@ -15,6 +15,7 @@ v2o -s '<合集链接>'          # 合集追加：只把新视频放进收件箱
 v2o status                  # 收件箱待办 + 最近一次运行日志
 v2o log [-f]                # 看日志
 v2o stats [--days N]        # 运行统计：原因码、成功路径、各阶段耗时、质量漂移
+v2o canary [report]         # 3 条固定视频重跑 hy4，和历史比，发现模型被悄悄换掉
 v2o fetch '<URL>'           # 只抓取，不调模型（调试用）
 v2o schedule on|off         # 每日定时处理收件箱
 ```
@@ -47,6 +48,7 @@ python3 tests/test_guard.py     # 修订守卫、双链裁剪、Canvas 整理
 python3 tests/test_fetch.py     # 字幕完整性检查、来源降级、Agent Reach 字段校验
 python3 tests/test_runs.py      # 运行记录与统计
 python3 tests/test_run.py       # 传给 Claude 的环境变量
+python3 tests/test_canary.py    # canary 判定
 ```
 
 以上测试都不联网、不花额度。另有：

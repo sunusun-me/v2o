@@ -46,26 +46,42 @@ class Runs(unittest.TestCase):
     def test_record_never_raises(self):
         self.assertFalse(R.record("/nonexistent-dir-xyz/\0bad", code="ok"))
 
-    def test_stats_funnel_and_drift(self):
-        for i in range(20):  # 后一半知识点骤降 → 漂移告警；事实问题 1→1.5 属于小数波动，不告警
-            R.record(self.p, code="ok", path="hy4", draft={"kp": 30 if i < 10 else 12, "chars": 7000,
-                     "ground": 1 if i < 10 else 1.5, "under": 0}, stages=[{"stage": "hy4", "rc": 0, "s": 60}], source="live")
+    def live(self, n, dur_min, kp_per_min, chars_per_kp=300, ground=1):
+        for _ in range(n):
+            kp = round(kp_per_min * dur_min)
+            R.record(self.p, code="ok", path="hy4", duration_sec=dur_min * 60, source="live",
+                     draft={"kp": kp, "chars": kp * chars_per_kp, "ground": ground, "under": 0},
+                     stages=[{"stage": "hy4", "rc": 0, "s": 60}])
+
+    def test_stats_funnel(self):
+        self.live(3, 20, 1.2)
         R.record(self.p, code="fetch_no_subs", source="live")
         out = R.stats(R.load(self.p))
         self.assertIn("fetch_no_subs", out)
-        self.assertIn("hy4 20", out)
-        self.assertIn("知识点: 30 → 12  ⚠️", out)
-        self.assertNotIn("事实问题: 1 → 1.5  ⚠️", out)
-        self.assertNotIn("字数: 7000 → 7000  ⚠️", out)
+        self.assertIn("hy4 3", out)
+
+    def test_mix_change_not_drift(self):  # 第四轮 #3：前半多是短视频、后半多是长视频，总数差几倍但密度不变
+        for _ in range(10):
+            self.live(1, 20, 1.2); self.live(1, 40, 0.8)
+        for _ in range(10):
+            self.live(1, 50, 0.8); self.live(1, 25, 1.2)
+        out = R.stats(R.load(self.p))
+        self.assertNotIn("⚠️", out)
+
+    def test_real_drop_flagged(self):  # 同一时长段里知识点密度整体降 40% → 告警（0.72×20 分钟取整为 14 个，即 0.70）
+        self.live(10, 20, 1.2); self.live(10, 20, 0.72)
+        out = R.stats(R.load(self.p))
+        self.assertIn("<30 分钟", out)
+        self.assertIn("知识点/分钟: 1.20 → 0.70  ⚠️", out)
+        self.assertNotIn("字/知识点: 300.00 → 300.00  ⚠️", out)
 
     def test_drift_ignores_backfill_and_small_samples(self):  # 实测误报：回灌旧数据 + 7 条样本触发了 3 个告警
         for i in range(6):
-            R.record(self.p, code="ok", draft={"kp": 32, "ground": 6, "under": 1}, source="backfill")
-        for i in range(2):
-            R.record(self.p, code="ok", draft={"kp": 21, "ground": 3, "under": 0}, source="live")
+            R.record(self.p, code="ok", draft={"kp": 32, "ground": 6, "under": 1}, duration_sec=1800, source="backfill")
+        self.live(2, 20, 1.0)
         out = R.stats(R.load(self.p))
         self.assertNotIn("⚠️", out)
-        self.assertIn("实跑成功 2 条，满 20 条后开始比较", out)
+        self.assertIn("每桶满 20 条实跑才比较（现在 <30 分钟 2）", out)
 
     def test_backfill_classifies_and_is_idempotent(self):
         self.work("youtube-OK", result={"name": "n", "engine": "hy4"})
