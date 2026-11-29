@@ -350,7 +350,9 @@ def main():
         json.dump(log, open(f"{W}/llm_log.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": build_card(W, ctx)}]
-    ctx_lim = envnum("V2O_LLM_CTX", "0", int)  # 模型上下文 token 数；0=不预估（网关 /models 不报上限）
+    # 模型上下文 token 数，0=不预估。网关 /models 不报上限；2026-11-29 实测 hy4 接受 52.4 万 token 的输入（更高未探，
+    # 再往上会被限流），默认取 520000。预估按「字符/1.5」偏保守（实测中文字幕约 0.54 token/字）。
+    ctx_lim = envnum("V2O_LLM_CTX", "520000", int)
     need = int(sum(len(m["content"]) for m in msgs) / 1.5) + MAX_TOKENS
     if ctx_lim and need > ctx_lim:
         log["steps"].append(f"单条过长: 预估 {need} > V2O_LLM_CTX {ctx_lim}"); save_log()

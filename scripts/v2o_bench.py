@@ -80,7 +80,7 @@ def main():
         rows = list(ex.map(lambda c: run_one(out, c), ids))
     import v2o_lint
     lint_ver = {"sha1": hashlib.sha1(open(os.path.join(HERE, "v2o_lint.py"), "rb").read()).hexdigest()[:10],
-                "limits": v2o_lint.LIMITS, "reasoning": os.environ.get("V2O_LLM_REASONING", "retry")}
+                "limits": v2o_lint.LIMITS, "reasoning": os.environ.get("V2O_LLM_REASONING", "none")}
     json.dump({"lint": lint_ver, "rows": rows}, open(os.path.join(out, "bench.json"), "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
     md = [f"lint {lint_ver['sha1']} · 推理模式 {lint_ver['reasoning']} · 阈值 {json.dumps(lint_ver['limits'], ensure_ascii=False)}\n",

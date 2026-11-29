@@ -83,7 +83,7 @@ transcript 很长时按 `## [..]` 分块用 offset/limit 分段读，**不要只
 
 **记录与观测**：每版草稿存进 `$W/drafts/`，过程记在 `$W/llm_log.json`，`result.json` 的 `engine` 字段标明实际引擎。每条链接的终态追加一行到 `$V2O_CACHE/runs.jsonl`（原因码、成功路径、各阶段耗时、初稿指标、修订守卫数值；`V2O_RUNS=0` 关闭），`v2o stats [--days N]` 汇总；质量漂移按时长分桶（<30 / 30–90 / ≥90 分钟）比较每分钟知识点、每个知识点的字数、每小时事实问题，每桶满 20 条实跑才比较。`v2o canary` 用 3 条固定缓存视频（`V2O_CANARY_IDS`）重跑 hy4，与它们各自的历史中位数比较，3 条平均落在 70%–140% 之外，或网关返回的模型名变了，就告警，用来发现模型被悄悄替换；历史在 `$V2O_CACHE/canary.jsonl`，网关不可用的那一轮不计入。终端里逐阶段显示进度，`~/.local/share/v2o/venv` 装了 rich 就原地刷新；定时任务只写日志。
 
-**常用开关**：`V2O_LLM_PROMPT` slim（默认）/ full；`V2O_LLM_REASONING` none（默认，A/B 实测快 3.4 倍、0 失控）/ retry / high；`V2O_LLM_MAX_TOKENS`（32000）、`V2O_LLM_READ_TIMEOUT`（120 秒）、`V2O_LLM_TOTAL_TIMEOUT`（900 秒）、`V2O_LLM_CTX`（模型上下文 token 数，默认 0 = 不预估）。
+**常用开关**：`V2O_LLM_PROMPT` slim（默认）/ full；`V2O_LLM_REASONING` none（默认，A/B 实测快 3.4 倍、0 失控）/ retry / high；`V2O_LLM_MAX_TOKENS`（32000）、`V2O_LLM_READ_TIMEOUT`（120 秒）、`V2O_LLM_TOTAL_TIMEOUT`（900 秒）、`V2O_LLM_CTX`（模型上下文 token 数，默认 520000：实测 hy4 接受 52.4 万 token 输入；设 0 关闭预估）。
 
 **改动后怎么验证**：
 - `python3 tests/test_ladder.py`（假网关 + 假 claude 跑真 `bin/v2o`，需能绑定本地端口）、`test_lint.py`、`test_guard.py`、`test_fetch.py`、`test_runs.py`、`test_run.py`、`test_canary.py`，都不联网、不花额度。
