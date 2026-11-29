@@ -8,9 +8,10 @@
 |---|---|---|
 | 第一轮 | 关推理、失败分流、精简提示词、质检与两层守卫、事实核对、近形人名 | 流式提前掐断（关推理后 0 失控）；长视频提纲（3.5 小时单次已覆盖）；引用保真 |
 | 第二轮 | 错误分类、Claude 去目录权限、字幕完整性检查、时间戳核对、覆盖定标、知识点下限、测试补齐、主控迁 Python | 向量检索、多模型链、SymSpell |
+| 第四轮 | 阶段 A：云凭证不再传给 Claude、`gateway_reject` 原因码、同一条被拒后只重写 1 次 | 块级锚点下限（第三轮已测 AUC 0.63）；块间近重复（现有近似重复检查已能拦）；剩余重构；长视频分段 |
 | 第三轮 | 单条被拒不卡收件箱、Claude `--restricted` 并经真实 Claude 金丝雀验证、字幕来源降级、runs.jsonl 与 `v2o stats`、定标留出验证、知识点字数下限、知识点块切分去重、叙事类标题修复 | L2 注入成功率统计（权限层已拦住）；第二轮修订（拒绝 26/27 是「没有改善」）；多模型轮换；其余重构 |
 
-当前：92 个测试（ladder 28、lint 33、guard 13、fetch 12、runs 6）全部通过。
+当前：96 个测试（ladder 29、lint 33、guard 13、fetch 12、runs 6、run 3）全部通过。
 
 ---
 
@@ -245,3 +246,28 @@
   3. 0.5→0 这种小数，相对变化很容易超过 30%。
 - 修复：只比较实跑记录；每半至少 `DRIFT_MIN=10` 条，不够时提示「满 20 条后开始比较」；相对变化超过 30% 之外，还要求绝对变化够大（知识点 ≥3、字数 ≥1000、事实问题 ≥2、覆盖问题 ≥1）。
 - 测试：`test_runs.py` 5 → 6，用这次的真实形态（回灌 6 条 + 实跑 2 条）复现，断言不再告警。
+
+---
+
+# 第四轮评审（2026-11-29）
+
+来源：外部模型对第四轮 `docs/REVIEW.md` 的评审（Q1–Q7 回答 + 10 条优先级）。它看的是 `215ec33`，比修复漂移误报的 `d67e39e` 早一版，所以 Q1 里「最少 6 行就报警」已经过时。
+
+| # | 建议 | 核实 | 状态 |
+|---|---|---|---|
+| 1 | `claude_env` 收紧白名单 | 属实：`AWS_*`、`GOOGLE_APPLICATION_CREDENTIALS` 被保留了，但本机没有走 Bedrock / Vertex | ✅ A |
+| 2 | exit 8 单独记原因码 | 属实：重写失败后记成 `claude_failed` | ✅ A |
+| 3 | 漂移告警按每分钟密度比较 | 「最少 6 行」已过时；长短视频混在一起导致的误报仍然成立 | B |
+| 4 | 固定 canary 视频定期重跑 | 合理，只调 hy4，免费 | B |
+| 5 | 块间近重复率、每块已核实锚点 | 近重复：把每个知识点块复制一遍，现有近似重复检查直接报「6 对（上限 2）」；锚点：第三轮 C 实测 AUC 0.63，否决 | 不做 |
+| 6 | 用字幕稿特征判断叙事类 | 待用数据验证能否分开 | C |
+| 7 | 412/567 退避、cookie 预检、ASR 分块断点续转 | 合理；回灌数据里失败都在抓取阶段 | C |
+| 8 | exit 8 的 Claude 重写设上限 | 部分已有：收件箱失败 3 次后停止自动重试，即同一条最多 3 次 Opus | ✅ A：收紧到 1 次 |
+| 9 | `V2O_LLM_CTX` 设默认值 | 需要先探测 hy4 的上下文上限 | B |
+| 10 | 长视频分段；剩余重构 | 同意评审意见：先做对比实验，或等改动出现互相牵连时再做 | 暂缓 |
+
+## 阶段 A 证据
+- #1：`claude_env()` 只保留 `ANTHROPIC_*`、`CLAUDE_CODE_OAUTH*`；只有设置了 `CLAUDE_CODE_USE_BEDROCK` 才保留 `AWS_*`，设置了 `CLAUDE_CODE_USE_VERTEX` 才保留 `GOOGLE_APPLICATION_CREDENTIALS`。不含密钥字样的 `AWS_REGION` 照常传递。新增 `tests/test_run.py` 3 个用例（默认、Bedrock、Vertex）；ladder 的工具面用例注入 `AWS_SECRET_ACCESS_KEY`、`AWS_SESSION_TOKEN`、`GOOGLE_APPLICATION_CREDENTIALS`，断言假 claude 的环境里都没有；`canary_claude.py` 加了 `fakeaws_in_stream` / `aws_in_child_env` 字段（付费脚本，本次未运行）。
+- #2：新原因码 `gateway_reject`，指网关拒绝之后 Claude 重写也没成功。`v2o stats` 单独列一行「网关拒绝的条目：N（Claude 接手成功 M）」。毒药视频用例的断言从 `claude_failed` 改为 `gateway_reject`。
+- #8：`prior_reject_rewrites()` 读 `runs.jsonl`，统计同一视频「被拒、重写、仍失败」的次数；达到 `V2O_REJECT_REWRITES`（默认 1）就不再调 Claude，记 `gateway_reject` 并提示人工处理。新增 ladder 用例：先写入一条历史记录，再跑同一视频，断言 Claude 调用 0 次。
+- 测试：96 个全部通过（ladder 29、lint 33、guard 13、fetch 12、runs 6、run 3）。

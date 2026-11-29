@@ -286,7 +286,9 @@ class Ladder(unittest.TestCase):
 
     # —— 第三轮评审 #2/#3 L0：Claude 的工具面与环境（确定性，不调真模型）——
     def test_claude_tool_surface_and_env(self):
-        gw, p, claude, notes = self.scenario(["bad"], extra_env={"SOME_API_TOKEN": "x", "ANTHROPIC_API_KEY": "keep"})
+        gw, p, claude, notes = self.scenario(["bad"], extra_env={
+            "SOME_API_TOKEN": "x", "ANTHROPIC_API_KEY": "keep", "AWS_SECRET_ACCESS_KEY": "aws",
+            "AWS_SESSION_TOKEN": "aws", "GOOGLE_APPLICATION_CREDENTIALS": "/g.json"})
         self.assertEqual(claude, ["sonnet", "opus"])
         calls = [c.split("\x1f") for c in open(self.argv_file).read().split("\x1e") if c.strip()]
         fin = f"Bash(python3 {SKILL}/scripts/v2o_finalize.py:*)"
@@ -302,6 +304,8 @@ class Ladder(unittest.TestCase):
         self.assertNotIn("V2O_LLM_KEY=", env)
         self.assertNotIn("SOME_API_TOKEN=", env)
         self.assertIn("ANTHROPIC_API_KEY=keep", env)  # Claude 自己的登录不受影响
+        for k in ("AWS_SECRET_ACCESS_KEY=", "AWS_SESSION_TOKEN=", "GOOGLE_APPLICATION_CREDENTIALS="):  # 第四轮 #1
+            self.assertNotIn(k, env)
         self.assertIn("V2O_VAULT=", env)  # finalize 要用
         cwds = open(f"{self.home}/claude_cwd.txt").read().split()
         self.assertTrue(cwds and all(c.endswith("/cache/youtube-TESTVID0001") for c in cwds), cwds)
@@ -330,9 +334,19 @@ class Ladder(unittest.TestCase):
         self.assertIn("TESTVID0002", inbox.split("## 已处理")[1])
         self.assertNotIn("配置错误", p.stdout + p.stderr)
         r1, r2 = self.runs()
-        self.assertEqual(r1["code"], "claude_failed")
+        self.assertEqual(r1["code"], "gateway_reject")  # 第四轮 #2：与普通的 Claude 兜底失败分开
         self.assertIn(("hy4", 8), [(s["stage"], s["rc"]) for s in r1["stages"]])
         self.assertEqual((r2["code"], r2["id"]), ("ok", "youtube-TESTVID0002"))
+
+    def test_repeated_reject_skips_claude(self):  # 第四轮 #8：同一条已「被拒 → 重写失败」过，不再烧 Opus
+        def seen(home):
+            with open(f"{home}/cache/runs.jsonl", "w") as f:
+                f.write(json.dumps({"id": "youtube-TESTVID0001", "code": "gateway_reject",
+                                    "stages": [{"stage": "hy4", "rc": 8}, {"stage": "claude_rewrite", "rc": 0}]}) + "\n")
+        gw, p, claude, notes = self.scenario(["ok"], prep=seen, extra_env={"V2O_LLM_CTX": "1000"})
+        self.assertEqual(claude, [])
+        self.assertEqual(self.runs()[-1]["code"], "gateway_reject")
+        self.assertIn("需要人工处理", p.stdout + p.stderr)
 
     def test_ctx_precheck_skips_gateway(self):
         gw, p, claude, notes = self.scenario(["ok"], extra_env={"V2O_LLM_CTX": "1000"})

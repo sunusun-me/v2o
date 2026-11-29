@@ -116,12 +116,27 @@ def prep_claude(W):
 
 
 SECRET_RE = re.compile(r"KEY|TOKEN|SECRET|PASSW|COOKIE|CREDENTIAL|AUTH", re.I)
-AUTH_KEEP = ("ANTHROPIC_", "CLAUDE_CODE_OAUTH", "AWS_", "GOOGLE_APPLICATION_CREDENTIALS")  # Claude 自己登录可能要用的
 
 
 def claude_env():
-    """给 Claude 子进程的环境：去掉 v2o 网关 key、cookie 等密钥，只留 Claude 自身登录所需（第三轮评审 #2）。"""
-    return {k: v for k, v in E.items() if not SECRET_RE.search(k) or k.startswith(AUTH_KEEP)}
+    """给 Claude 子进程的环境：名字像密钥的变量一律去掉，只留 Claude 自身登录所需（第三/四轮评审）。
+    云凭证（AWS_*、GOOGLE_APPLICATION_CREDENTIALS）只在 Claude Code 确实走 Bedrock / Vertex 时才保留。"""
+    keep = ["ANTHROPIC_", "CLAUDE_CODE_OAUTH"]
+    if E.get("CLAUDE_CODE_USE_BEDROCK"):
+        keep.append("AWS_")
+    if E.get("CLAUDE_CODE_USE_VERTEX"):
+        keep.append("GOOGLE_APPLICATION_CREDENTIALS")
+    return {k: v for k, v in E.items() if not SECRET_RE.search(k) or k.startswith(tuple(keep))}
+
+
+def prior_reject_rewrites(vid):
+    """这条视频此前「网关拒绝 → Claude 重写仍失败」的次数（读 runs.jsonl）。"""
+    n = 0
+    for r in runs.load(f"{CACHE}/runs.jsonl"):
+        st = [(s.get("stage"), s.get("rc")) for s in r.get("stages") or []]
+        if r.get("id") == vid and r.get("code") != "ok" and ("hy4", 8) in st and any(k == "claude_rewrite" for k, _ in st):
+            n += 1
+    return n
 
 
 def claude_args(W, prompt, model, tools, bash):
@@ -196,8 +211,13 @@ def process(url, focus="", origin=""):
             return pause(f"v2o 内部错误（详情见 {LOG} 末尾），已暂停", "internal")
         if lrc == 6 and E.get("V2O_GATEWAY_DOWN", "pause") != "claude":
             return pause(f"网关不可用（{E.get('V2O_LLM_BASE', 'http://127.0.0.1:3002/v1')}），已暂停；启动网关后重跑，或设 V2O_GATEWAY_DOWN=claude 改用 Claude", "gateway_down")
-        if lrc == 8:  # 只是这一条被网关拒绝（过长 / 审核）：不暂停整批，直接让 Claude 重写；失败也只记本条
+        rejected = lrc == 8
+        if rejected:  # 只是这一条被网关拒绝（过长 / 审核）：不暂停整批，让 Claude 重写；失败也只记本条
             say(f"  {engine} 拒绝这一条（字幕过长或内容审核，详情见 {W}/llm_log.json）")
+            cap = int(E.get("V2O_REJECT_REWRITES", "1") or 1)
+            if prior_reject_rewrites(os.path.basename(W)) >= cap:  # 同一条反复被拒：不再每次都烧一次 Opus
+                return fail(f"网关拒绝这一条，Claude 已重写过 {cap} 次仍未成功，需要人工处理"
+                            f"（可改 V2O_REJECT_REWRITES 放宽）", "gateway_reject")
         if lrc == 0 and os.path.exists(f"{W}/result.json"):
             return from_result_json(W)
         if os.path.exists(f"{W}/result.json"):
@@ -222,6 +242,8 @@ def process(url, focus="", origin=""):
         return dup_result(open(f"{W}/duplicate.txt", encoding="utf-8").read())
     if os.path.exists(f"{W}/result.json"):
         return from_result_json(W, path="claude_rewrite")
+    if kind == "video" and any(s["stage"] == "hy4" and s["rc"] == 8 for s in TRACE["stages"]):
+        return fail(f"网关拒绝这一条，Claude 重写也未通过，见 {LOG}", "gateway_reject")
     return fail(f"提炼/校验未通过，见 {LOG}", "claude_failed")
 
 

@@ -18,7 +18,7 @@ CODES = {
     "fetch_no_subs": "无字幕或字幕不完整", "fetch_download": "下载失败", "fetch_bad_url": "不是有效链接",
     "fetch_clone": "仓库克隆失败", "fetch_asr": "语音转写中断或失败", "fetch_other": "抓取其他失败",
     "gateway_down": "网关不可用（暂停）", "config": "网关配置错误（暂停）", "internal": "内部错误（暂停）",
-    "claude_failed": "Claude 兜底后仍未通过", "unknown": "未分类",
+    "claude_failed": "Claude 兜底后仍未通过", "gateway_reject": "网关拒绝这一条（过长/审核），Claude 也没救回", "unknown": "未分类",
 }
 FETCH_CODE = {("video", 3): "fetch_no_subs", ("video", 4): "fetch_download", ("video", 2): "fetch_bad_url",
               ("repo", 2): "fetch_bad_url", ("repo", 4): "fetch_clone"}
@@ -139,6 +139,10 @@ def stats(rows):
                 v = st[k]
                 out.append(f"  {k:16s} {len(v):5d}  {sum(1 for s in v if s.get('rc')):7d}  "
                            f"{statistics.median(s.get('s', 0) for s in v):6.0f}s")
+    rej = [r for r in rows if any((s.get("stage"), s.get("rc")) == ("hy4", 8) for s in r.get("stages") or [])]
+    if rej:
+        saved = sum(1 for r in rej if r.get("code") == "ok")
+        out.append(f"\n网关拒绝的条目：{len(rej)}（Claude 接手成功 {saved}）")
     rv = collections.Counter((r.get("revise") or {}).get("result") for r in rows if r.get("revise"))
     if rv:
         out.append("\n修订：" + "，".join(f"{k} {n}" for k, n in rv.items()))

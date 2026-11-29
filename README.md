@@ -46,6 +46,7 @@ python3 tests/test_lint.py      # 质检规则
 python3 tests/test_guard.py     # 修订守卫、双链裁剪、Canvas 整理
 python3 tests/test_fetch.py     # 字幕完整性检查、来源降级、Agent Reach 字段校验
 python3 tests/test_runs.py      # 运行记录与统计
+python3 tests/test_run.py       # 传给 Claude 的环境变量
 ```
 
 以上测试都不联网、不花额度。另有：
