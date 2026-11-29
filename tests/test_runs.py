@@ -47,15 +47,25 @@ class Runs(unittest.TestCase):
         self.assertFalse(R.record("/nonexistent-dir-xyz/\0bad", code="ok"))
 
     def test_stats_funnel_and_drift(self):
-        for i in range(8):  # 后一半知识点骤降 → 漂移告警
-            R.record(self.p, code="ok", path="hy4", draft={"kp": 30 if i < 4 else 12, "chars": 7000, "ground": 1, "under": 0},
-                     stages=[{"stage": "hy4", "rc": 0, "s": 60}], source="live")
+        for i in range(20):  # 后一半知识点骤降 → 漂移告警；事实问题 1→1.5 属于小数波动，不告警
+            R.record(self.p, code="ok", path="hy4", draft={"kp": 30 if i < 10 else 12, "chars": 7000,
+                     "ground": 1 if i < 10 else 1.5, "under": 0}, stages=[{"stage": "hy4", "rc": 0, "s": 60}], source="live")
         R.record(self.p, code="fetch_no_subs", source="live")
         out = R.stats(R.load(self.p))
         self.assertIn("fetch_no_subs", out)
-        self.assertIn("hy4 8", out)
+        self.assertIn("hy4 20", out)
         self.assertIn("知识点: 30 → 12  ⚠️", out)
+        self.assertNotIn("事实问题: 1 → 1.5  ⚠️", out)
         self.assertNotIn("字数: 7000 → 7000  ⚠️", out)
+
+    def test_drift_ignores_backfill_and_small_samples(self):  # 实测误报：回灌旧数据 + 7 条样本触发了 3 个告警
+        for i in range(6):
+            R.record(self.p, code="ok", draft={"kp": 32, "ground": 6, "under": 1}, source="backfill")
+        for i in range(2):
+            R.record(self.p, code="ok", draft={"kp": 21, "ground": 3, "under": 0}, source="live")
+        out = R.stats(R.load(self.p))
+        self.assertNotIn("⚠️", out)
+        self.assertIn("实跑成功 2 条，满 20 条后开始比较", out)
 
     def test_backfill_classifies_and_is_idempotent(self):
         self.work("youtube-OK", result={"name": "n", "engine": "hy4"})

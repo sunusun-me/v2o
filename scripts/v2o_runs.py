@@ -23,6 +23,7 @@ CODES = {
 FETCH_CODE = {("video", 3): "fetch_no_subs", ("video", 4): "fetch_download", ("video", 2): "fetch_bad_url",
               ("repo", 2): "fetch_bad_url", ("repo", 4): "fetch_clone"}
 _YTDLP = None
+DRIFT_MIN = 10  # 漂移比较每半至少多少条实跑
 
 
 def ytdlp_version():
@@ -141,16 +142,20 @@ def stats(rows):
     rv = collections.Counter((r.get("revise") or {}).get("result") for r in rows if r.get("revise"))
     if rv:
         out.append("\n修订：" + "，".join(f"{k} {n}" for k, n in rv.items()))
-    dr = [r for r in ok if r.get("draft")]
-    if len(dr) >= 6:  # 质量漂移：最近一半 vs 之前一半的中位数（同 ID 模型被悄悄换实现时最先在这里露头）
+    # 质量漂移：只比实跑（回灌数据来自旧版本，混进来会误报）；每半至少 DRIFT_MIN 条；
+    # 相对变化 >30% 且绝对变化够大才告警（0.5→0 这种小数不算）
+    dr = [r for r in ok if r.get("draft") and r.get("source") != "backfill"]
+    if len(dr) < 2 * DRIFT_MIN:
+        out.append(f"\n初稿质量漂移：实跑成功 {len(dr)} 条，满 {2 * DRIFT_MIN} 条后开始比较")
+    else:
         h = len(dr) // 2
-        out.append("\n初稿质量（前一半 → 后一半，中位数）：")
-        for k, lab in (("kp", "知识点"), ("chars", "字数"), ("ground", "事实问题"), ("under", "覆盖问题")):
+        out.append(f"\n初稿质量（实跑，前 {h} 条 → 后 {len(dr) - h} 条，中位数）：")
+        for k, lab, min_abs in (("kp", "知识点", 3), ("chars", "字数", 1000), ("ground", "事实问题", 2), ("under", "覆盖问题", 1)):
             a = [r["draft"][k] for r in dr[:h] if r["draft"].get(k) is not None]
             b = [r["draft"][k] for r in dr[h:] if r["draft"].get(k) is not None]
             if a and b:
                 ma, mb = statistics.median(a), statistics.median(b)
-                flag = "  ⚠️ 偏移 >30%" if ma and abs(mb - ma) / ma > 0.3 else ""
+                flag = "  ⚠️ 偏移" if abs(mb - ma) >= min_abs and (not ma or abs(mb - ma) / ma > 0.3) else ""
                 out.append(f"  {lab}: {ma:g} → {mb:g}{flag}")
     models = collections.Counter(r.get("model") for r in rows if r.get("model"))
     if len(models) > 1:
