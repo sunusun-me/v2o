@@ -1,6 +1,6 @@
 # v2o 优化路线图
 
-四轮外部模型评审（各 10 条建议，编号 #1–#10），每条先在本机核实，再排期实施。每个阶段完成时记下证据（命令和关键输出）；没验证的写 UNVERIFIED。
+五轮外部模型评审（各约 10 条建议，编号 #1–#10），每条先在本机核实，再排期实施。每个阶段完成时记下证据（命令和关键输出）；没验证的写 UNVERIFIED。
 
 ## 总览（截至 2026-11-29）
 
@@ -10,8 +10,9 @@
 | 第二轮 | 错误分类、Claude 去目录权限、字幕完整性检查、时间戳核对、覆盖定标、知识点下限、测试补齐、主控迁 Python | 向量检索、多模型链、SymSpell |
 | 第三轮 | 单条被拒不卡收件箱、Claude `--restricted` 并经真实 Claude 金丝雀验证、字幕来源降级、runs.jsonl 与 `v2o stats`、定标留出验证、知识点字数下限、知识点块切分去重、叙事类标题修复 | L2 注入成功率统计（权限层已拦住）；第二轮修订（拒绝 26/27 是「没有改善」）；多模型轮换；其余重构 |
 | 第四轮 | 云凭证不再传给 Claude、`gateway_reject` 原因码、同一条被拒后只重写 1 次；漂移按时长分桶比密度；`v2o canary`；`V2O_LLM_CTX` 默认 520000；抓取限流退避、`fetch_cookie`、ASR 分块断点续转 | 字幕特征判叙事类（样本混杂）；块级锚点下限（第三轮已测 AUC 0.63）；块间近重复（现有近似重复检查已能拦）；剩余重构；长视频分段 |
+| 第五轮 | canary 改冻结基线 + 对数比值单侧判定（每批 3×2）；抓取失败归类留证（实测 9/9 YouTube 失败是会员专属，改为不再重试）；`bot_check` 不再算 cookie；网关预检与 `v2o gateway`；同频道笔记名按行切（修空格 bug）；ctx 不外发本机路径；退出码登记表 | 长视频分段（≥90 分钟仅 2/46）；深度新指标（未验证，待 AUC 实验）；叙事频道清单；配对多模型比较（等有候选模型）；收件箱积压天数（收件箱条目没有加入日期）|
 
-当前：129 个测试（ladder 31、lint 33、guard 13、fetch 20、runs 8、run 3、canary 6、gateway 6）全部通过。第五轮评审包已准备好（`docs/REVIEW.md` 第 5 节列出 7 个自查优化点），见文末「第五轮准备」。
+当前：137 个测试（ladder 33、lint 33、guard 13、fetch 25、runs 8、run 3、canary 11、gateway 6、card 2、exit_codes 3）全部通过。
 
 ---
 
@@ -330,4 +331,42 @@
 - 测试：ladder 29 → 31（网关不通时阶段只有 dedupe、提示含 `v2o gateway start`；收件箱两条都留着且不记失败；`V2O_GATEWAY_DOWN=claude` 照旧抓取）；新增 `tests/test_gateway.py` 6 个（200/401/404/500 都算在线、拒绝连接算离线、status 退出码、在线时 start 不动、canary 离线退出 6）。全部 129 个通过。
 - 真实环境（网关停着）：`bin/v2o gateway` 打印离线并退出 6；`bin/v2o canary` 用时 0.06 秒，退出 6，没有跑评测；`bin/v2o status` 显示网关离线。
 - UNVERIFIED：`v2o gateway start` 还没真实拉起过。要在 Terminal.app 里运行才能比 Claude 会话活得久，留给用户运行。
+
+# 第五轮评审（2026-11-29）
+
+来源：外部模型对第五轮 `docs/REVIEW.md` 的评审（9 条）。它看的是 `90218f1`，比网关预检的 `2b5e14a` 早一版。它撤回了第四轮 #5、#6。
+
+| # | 建议 | 核实 | 状态 |
+|---|---|---|---|
+| 1 | canary 判定功效低；基线会被污染；改冻结基线 + 对数均值单侧 + 加样本 | **结论成立，但 σ 假设偏大**：评审按单次波动范围估 σ≈0.33；`canary.jsonl` 实测知识点 0.13–0.15、字数 0.09–0.11。σ=0.33 时复现了评审的数字（误报 13%、检出 31%、污染后 11%）；σ=0.14 时现行规则检出 25% 下降只有 20%，污染后 0.1%——70% 的区间太宽 | ✅ A：每批 3×2 就够，不需要 10–12 次 |
+| 2 | 抓取失败归类留证；`Sign in to confirm` 误算 cookie；去 `--no-warnings`；版本落后提示 | 属实（`COOKIE_ERR` 含 `Sign in to confirm`，原有测试 `test_cookie_error_exits_5` 用的正是机器人验证文本）。**实测回答了「YouTube 失败是哪一类」：9/9 都是会员专属** | ✅ B，另加：永久失败不再重试 |
+| 3 | 网关只做可见性 | 上一版已做预检（只看连通）；评审建议用 `probe()` 同时验证鉴权和模型名——鉴权、模型名错误已由 v2o_llm 退出 7 整批暂停，不白花钱，只是晚一步，不改 | ✅ 已做；`v2o status` 加最近实跑 / 成功时间。积压天数不做：收件箱条目没有加入日期 |
+| 4 | 数据少时用配对、序贯 | 同意；canary 就是配对数据的来源 | ⏸ 等有候选模型时用 canary 做配对比较 |
+| 5 | 长视频先量化 | `runs.jsonl` 46 条有时长的记录里 ≥90 分钟只有 2 条（4%），低于评审给的 10% | ✗ 不做 |
+| 6 | 窗口独有词最小召回 | 评审自注「推断，没有数据」 | ⏸ 需要先跑 AUC 实验（37 篇 Claude 笔记 vs 浅化版本），<0.8 放弃 |
+| 7 | 叙事类改频道清单 | 可行但要用户维护；现行声明判定漏 1/7 | ⏸ |
+| 8 | 退出码登记表 + 扫描测试 | 同意最小版本 | ✅ C |
+| 9 | canary 纳入 ground；外发内容核对；stats 标来源 | ground 现在只展示（基线均值 0.4，太稀疏，不宜判定）；外发核对**发现两处**（见 C）；stats 已分实跑 / 回灌，加了每个原因码的实跑数 | ✅ C |
+
+## 阶段 A 证据（canary）
+- σ：`canary.jsonl` 按视频算 log 值标准差——R4KL 知识点 0.142 / 字数 0.106（14 次），XDCnpg 0.134 / 0.090（15 次），BV1Toxx6 0.148 / 0.092（15 次）。
+- 新判定（`v2o_canary.report()`）：基线 = 最近一次 rebase 之后每条最早 10 次成功（冻结）；只判最新一批（`batch` 字段，同一次 `v2o canary` 的所有轮）；m = 本批 log(值 / 基线中位数) 的均值；SE = σ·sqrt(1/n + π/(2·nb·nv))；m < −1.96·SE 告警。默认每批 2 轮（`V2O_CANARY_RUNS`）。新命令 `v2o canary rebase [原因]`。
+- 模拟（直接调 `report()`，3 条 × 2 次，基线每条 10 次，各 1000 次）：σ=0.14 误报 5.5%、检出 −25% 100%、−15% 98%；σ=0.25 误报 5.1%、检出 −25% 98%、−15% 65%。`tests/test_canary.py` 6 → 11（基线未满不判、正常不告警、−25% 告警、上升不告警、8 批退化进历史后仍告警、rebase 后重建、只判最新一批、模型名 / 提示词变化、失败、300 次模拟的误报 <10% 与检出 >90%）。
+- **真实数据上的第一次判定**：用户在 Terminal.app 里拉起网关后跑了新版 canary（批次 20261129-081740，6 次全部成功）：知识点为基线的 88%（告警线 89%）告警；字数 96%（告警线 93%）正常；事实问题本批 0.3、基线 0.4。报告注明质检规则在基线之后改过。
+  - 拆开看：9 次实跑都是同一版质检规则（8182532141），基线来自 4 个更早的版本；每个知识点的字数中位数比基线高 3%–15%（BV1Toxx6 1.03、R4KL 1.07、XDCnpg 1.15），总字数不变——符合第三轮加的「知识点块字数中位数 ≥80」让知识点变少变长，不像模型退化。但旧规则下 seed 批次本身也在 0.87–1.04 之间波动，不能完全排除。**是否 rebase 由用户决定。**
+- 顺带：`v2o gateway start` 已由用户在 Terminal.app 实跑，`detached-run status new-api` 为 running，`v2o status` 显示在线（上一节的 UNVERIFIED 已解除）。
+
+## 阶段 B 证据（抓取失败）
+- `v2o_fetch.classify()` 按顺序归类：rate_limit、bot_check、age_or_member、unavailable、extractor_broken、network、cookie、other；关键行截断 200 字、去掉 cookie 值和家目录。`COOKIE_ERR` 去掉 `Sign in to confirm`。`ytdlp()` 不再带 `--no-warnings`。die() 把归类写到 `V2O_FETCH_FAIL` 指定的文件，`v2o_run` 读回记进 `runs.jsonl`；不是 yt-dlp 的失败（无字幕等）用 die 的说明归类。bot_check / extractor_broken 时查 yt-dlp 版本，落后 30 天以上提示升级（不自动升级）。
+- **实测**：用新代码重抓历史 9 条 YouTube 下载失败（只抓取，不调模型）：9/9 退出 4，`fail_class=age_or_member`，关键行都是「Join this channel to get access to members-only content」。所以这些失败既不是限流、机器人验证，也不是 yt-dlp 过旧（本机 2026.10.26）。
+- 据此：`age_or_member`、`unavailable` 是永久失败，`v2o_run` 给原因加「不再重试：」前缀，`v2o_inbox fail` 见到前缀直接记满 3 次；其他类别给出具体提示（会员专属要已加入会员的浏览器登录态等）。
+- 归类时发现 `Unsupported URL` 原本会被算成 extractor_broken（触发版本检查）；它是链接问题，改归 other。
+- 测试：fetch 20 → 25（11 段典型 stderr 归类、关键行脱敏与截断、版本天数、die 写失败文件、机器人验证退出 4 而不是 5；原 cookie 用例改用 B 站 cookie 失效文本）；ladder 31 → 33（真实 `bin/v2o` 下 fail_class / fail_line / ytdlp_age_days 进 runs.jsonl；会员专属在收件箱直接记满）。
+
+## 阶段 C 证据
+- **同频道笔记名 bug（核对外发内容时发现）**：`vault_names()` / `vault_hits()` 用 `stdout.split()` 切 rg 输出，文件名里的空格把名字切碎。真实 vault 46 篇笔记 42 篇带空格；修前 R4KL 的同频道清单是 `['2026-10', '', 'CS3', '']…`（9 个碎片），修后是 1 个完整文件名。改为按行切。
+- **外发内容**：`ctx.json` 的 `work` 字段是本机绝对路径（含用户名），整份 ctx 原样发给网关。`card_ctx()` 去掉 `work`；实测 R4KL 的完整任务卡里不再出现家目录和用户名。网关本身是本机 new-api，hy4 请求会再转发给上游免费模型服务，上游的数据保留政策未核对（UNVERIFIED）。
+- 退出码：`references/exit_codes.tsv` 登记 20 个（文件, 数字）组合；`tests/test_exit_codes.py` 扫描 `sys.exit(N)`、`die(N`、bash `exit N`、v2o_gateway 的 `return N`、v2o_run 的映射表，未登记就失败；登记了但代码里没有的也报。反向验证：删掉表里 v2o_llm 的 70，测试报 `scripts/v2o_llm.py: 70`。
+- `v2o status` 加「最近一次实跑 / 最近一次成功」；`v2o stats` 原因码加实跑列。
+- 测试：新增 `test_card.py` 2、`test_exit_codes.py` 3。全部 137 个通过。
 

@@ -203,7 +203,7 @@ def vault_names(ctx):
                            capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):  # 没装 rg 或 vault 太大：不查双链也能写，不能因此失败
         p = subprocess.CompletedProcess([], 1, "", "")
-    return [os.path.basename(x)[:-3] for x in p.stdout.split()]
+    return [os.path.basename(x)[:-3] for x in p.stdout.splitlines() if x.endswith(".md")]  # 文件名常带空格，按行切
 
 
 def vault_hits(ctx):
@@ -215,16 +215,23 @@ def vault_hits(ctx):
                            capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):  # 没装 rg 或 vault 太大：不查双链也能写，不能因此失败
         p = subprocess.CompletedProcess([], 1, "", "")
-    names = sorted(os.path.basename(x)[:-3] for x in p.stdout.split())[-10:]
+    names = sorted(os.path.basename(x)[:-3] for x in p.stdout.splitlines() if x.endswith(".md"))[-10:]
     if not names:
         return "（vault 里没有同频道笔记，按概念名写 [[概念]] 即可）"
     return "可用作双链的同频道已有笔记，文件名精确如下：\n" + "\n".join(f"- {n}" for n in names)
 
 
+CTX_PRIVATE = ("work",)  # 本机路径（含用户名），模型用不到，不发给网关（第五轮 #9）
+
+
+def card_ctx(ctx):
+    return {k: v for k, v in ctx.items() if k not in CTX_PRIVATE}
+
+
 def build_card(W, ctx):
     tr = open(f"{W}/transcript.md", encoding="utf-8").read()
     tail = (f"【vault 双链检索结果】\n{vault_hits(ctx)}\n\n"
-            f"【ctx.json】\n{json.dumps(ctx, ensure_ascii=False, indent=1)}\n\n【transcript.md】\n{tr}\n")
+            f"【ctx.json】\n{json.dumps(card_ctx(ctx), ensure_ascii=False, indent=1)}\n\n【transcript.md】\n{tr}\n")
     if PROMPT == "slim":  # 无工具单次调用专用的精简说明（references/prompt-llm.md）
         guide = open(f"{SKILL}/references/prompt-llm.md", encoding="utf-8").read()
         return f"{guide}\n\n{PROTO}\n\n{tail}"

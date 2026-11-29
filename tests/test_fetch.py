@@ -136,10 +136,18 @@ class YtdlpRetry(unittest.TestCase):  # 第四轮评审 #7：412/567 限流退�
         self.assertEqual((e.exception.code, fake.calls), (4, 1))
 
     def test_cookie_error_exits_5(self):
-        F.subprocess.run = FakeRun([(1, "ERROR: Sign in to confirm you're not a bot. Use --cookies")])
+        F.subprocess.run = FakeRun([(1, "ERROR: [BiliBili] xxx: cookies are no longer valid")])
         with self.assertRaises(SystemExit) as e:
             F.ytdlp(["x"])
         self.assertEqual(e.exception.code, 5)
+
+    def test_bot_check_is_not_cookie(self):  # 第五轮 #2：YouTube「确认不是机器人」单独归类，不报 cookie 过期
+        F.subprocess.run = FakeRun([(1, "ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies")])
+        with self.assertRaises(SystemExit) as e:
+            F.ytdlp(["x"])
+        self.assertEqual(e.exception.code, 4)
+        self.assertEqual(F.LAST_FAIL["fail_class"], "bot_check")
+
 
     def cookie_file(self, exp):
         p = os.path.join(tempfile.mkdtemp(), "c.txt")
@@ -160,6 +168,52 @@ class YtdlpRetry(unittest.TestCase):  # 第四轮评审 #7：412/567 限流退�
         with self.assertRaises(SystemExit) as e:
             F.die(3)
         self.assertEqual(e.exception.code, 5)
+
+
+class FailClassify(unittest.TestCase):  # 第五轮评审 #2：失败归类与留证
+    SAMPLES = [
+        ("ERROR: [youtube] x: HTTP Error 429: Too Many Requests", "rate_limit"),
+        ("ERROR: [youtube] x: Sign in to confirm you’re not a bot. This helps protect our community", "bot_check"),
+        ("ERROR: [youtube] x: Sign in to confirm your age. This video may be inappropriate", "age_or_member"),
+        ("ERROR: [youtube] x: Join this channel to get access to members-only content", "age_or_member"),
+        ("ERROR: [youtube] x: Video unavailable. This video has been removed by the uploader", "unavailable"),
+        ("ERROR: [youtube] x: The uploader has not made this video available in your country", "unavailable"),
+        ("WARNING: [youtube] nsig extraction failed: Some formats may be missing\nERROR: Requested format is not available", "extractor_broken"),
+        ("ERROR: [youtube] x: Unable to extract player response", "extractor_broken"),
+        ("ERROR: Unable to download webpage: <urlopen error [Errno 8] nodename nor servname provided> (caused by TransportError('timed out'))", "network"),
+        ("ERROR: [BiliBili] x: cookies are no longer valid", "cookie"),
+        ("ERROR: something new happened", "other"),
+    ]
+
+    def setUp(self):
+        F.LAST_FAIL.clear()
+
+    def test_samples(self):
+        for err, want in self.SAMPLES:
+            self.assertEqual(F.classify(err)[0], want, err)
+
+    def test_line_scrubbed_and_truncated(self):
+        home = os.path.expanduser("~")
+        cls, key = F.classify(f"ERROR: cookie=SESSDATA=abc123secret bad at {home}/x " + "y" * 300)
+        self.assertNotIn("abc123secret", key)
+        self.assertNotIn(home, key)
+        self.assertLessEqual(len(key), 200)
+
+    def test_age_days(self):
+        self.assertIsNone(F.ytdlp_age_days("nightly"))
+        self.assertGreater(F.ytdlp_age_days("2020.01.01"), 1000)
+
+    def test_die_writes_fail_file(self):
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "ff.json")
+        os.environ["V2O_FETCH_FAIL"] = p
+        self.addCleanup(os.environ.pop, "V2O_FETCH_FAIL", None)
+        with self.assertRaises(SystemExit):
+            F.die(3, "所有来源都没有合格字幕：Agent Reach 无字幕")
+        import json
+        r = json.load(open(p))
+        self.assertEqual((r["fail_class"], r["fail_exit"]), ("other", 3))
+        self.assertIn("没有合格字幕", r["fail_line"])
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "需要 ffmpeg")

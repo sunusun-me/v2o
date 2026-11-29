@@ -12,7 +12,8 @@
 #   v2o status                 看收件箱待办 + 最近一次运行日志
 #   v2o log [-f]               看日志；-f 实时跟随，本轮跑完自动退出
 #   v2o stats [--days N]       运行统计：原因码、成功路径、各阶段耗时、初稿质量漂移（读 $V2O_CACHE/runs.jsonl）
-#   v2o canary [report]        固定 3 条缓存视频重跑 hy4，和它们自己的历史比（发现模型被悄悄换掉）；report 只看结果
+#   v2o canary [report|rebase] 固定 3 条缓存视频各重跑 hy4 2 次，和冻结基线比（发现模型被悄悄换掉）；
+#                              report 只看结果；rebase 在有意改了模型 / 提示词 / 质检规则后重设基线
 #   v2o fetch <URL>            只抓取/克隆（调试用，不调模型）
 #   v2o gateway [start]        看 hy4 网关（new-api）是否在线；start 用 detached-run 拉起（请在 Terminal.app 里运行）
 #                              inbox、直接处理、canary 开始前都会先查网关，不在就明确报错暂停，不白抓字幕
@@ -208,10 +209,11 @@ open(p,"w",encoding="utf-8").write(t)' "$V2O_INBOX" && echo "已加入收件箱�
   inbox)  lock; say "== 收件箱 $V2O_INBOX =="
           python3 "$SKILL/scripts/v2o_inbox.py" list "$V2O_INBOX" | run_list inbox ;;
   status) echo "收件箱：$V2O_INBOX"; python3 "$SKILL/scripts/v2o_inbox.py" list "$V2O_INBOX" | cut -f1,3 | sed 's/^/  待办 /'
-          schedule; python3 "$SKILL/scripts/v2o_gateway.py" status; echo "--- 最近日志 ---"; tail -n 15 "$LOG" 2>/dev/null ;;
+          schedule; python3 "$SKILL/scripts/v2o_gateway.py" status
+          python3 "$SKILL/scripts/v2o_runs.py" last "$V2O_CACHE/runs.jsonl"; echo "--- 最近日志 ---"; tail -n 15 "$LOG" 2>/dev/null ;;
   log)    shift; show_log "${1:-}" ;;
   stats)  shift; python3 "$SKILL/scripts/v2o_runs.py" stats "$V2O_CACHE/runs.jsonl" "$@" ;;
-  canary) shift; if [ "${1:-run}" = report ]; then python3 "$SKILL/scripts/v2o_canary.py" report; else python3 "$SKILL/scripts/v2o_canary.py" run "$@"; fi ;;
+  canary) shift; case "${1:-run}" in report|rebase) python3 "$SKILL/scripts/v2o_canary.py" "$@";; run) shift; python3 "$SKILL/scripts/v2o_canary.py" run "$@";; *) python3 "$SKILL/scripts/v2o_canary.py" run "$@";; esac ;;
   gateway) shift; python3 "$SKILL/scripts/v2o_gateway.py" "${1:-status}" ;;
   fetch)  shift; case "$1" in *github.com/*) python3 "$SKILL/scripts/r2o_fetch.py" "$1" $REFRESH;; *) python3 "$SKILL/scripts/v2o_fetch.py" "$1" $REFRESH;; esac ;;
   schedule) shift; schedule "${1:-}" ;;

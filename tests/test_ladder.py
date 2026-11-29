@@ -218,6 +218,33 @@ class Ladder(unittest.TestCase):
         self.assertIn("TESTVID0002", inbox.split("## 已处理")[0])
         self.assertNotIn("失败", inbox)  # 暂停不记失败次数
 
+    def test_fetch_failure_class_recorded(self):  # 第五轮 #2：抓取失败的归类和关键行写进 runs.jsonl
+        def prep(home):
+            with open(f"{home}/bin/yt-dlp", "w") as f:
+                f.write("#!/bin/sh\n[ \"$1\" = --version ] && { echo 2020.01.01; exit 0; }\n"
+                        "echo \"ERROR: [youtube] NEWVID00001: Sign in to confirm you\'re not a bot\" >&2; exit 1\n")
+        gw = Gateway(["ok"]); self.addCleanup(gw.close)
+        p, claude, notes = self.run_v2o(gw.port, prep=prep, args=["https://www.youtube.com/watch?v=NEWVID00001"])
+        r = self.runs()[0]
+        self.assertEqual((r["code"], r.get("fail_class")), ("fetch_download", "bot_check"))
+        self.assertIn("not a bot", r.get("fail_line", ""))
+        self.assertGreater(r.get("ytdlp_age_days") or 0, 1000)
+        self.assertEqual(claude, [])
+
+    def test_members_only_not_retried_in_inbox(self):  # 实测：历史 9 条 YouTube 下载失败全是会员专属
+        def prep(home):
+            with open(f"{home}/bin/yt-dlp", "w") as f:
+                f.write("#!/bin/sh\necho \"ERROR: [youtube] NEWVID00002: Join this channel to get access to "
+                        "members-only content like this video\" >&2; exit 1\n")
+            with open(f"{home}/videos.md", "w") as f:
+                f.write("# 收件箱\n\n- https://www.youtube.com/watch?v=NEWVID00002\n\n## 已处理\n")
+        gw = Gateway(["ok"]); self.addCleanup(gw.close)
+        p, claude, notes = self.run_v2o(gw.port, prep=prep, args=["inbox"])
+        self.assertEqual(self.runs()[0].get("fail_class"), "age_or_member")
+        inbox = open(f"{self.home}/videos.md").read()
+        self.assertIn("v2o失败×3", inbox)
+        self.assertIn("会员专属", inbox)
+
     def test_gateway_down_claude_mode_still_fetches(self):  # V2O_GATEWAY_DOWN=claude：不做预检，照旧回退
         p, claude, notes = self.run_v2o(free_port(), extra_env={"V2O_GATEWAY_DOWN": "claude"})
         self.assertIn("fetch", [x["stage"] for x in self.runs()[0]["stages"]])

@@ -121,9 +121,16 @@ def stats(rows):
     out.append(f"记录 {len(rows)} 条（实跑 {len(live)}，回灌 {len(rows) - len(live)}），"
                f"{rows[0].get('ts', '')[:10]} → {rows[-1].get('ts', '')[:10]}")
     c = collections.Counter(r.get("code", "unknown") for r in rows)
-    out.append("\n原因码：")
+    cl = collections.Counter(r.get("code", "unknown") for r in live)
+    out.append("\n原因码（全部 / 其中实跑）：")
     for k, n in c.most_common():
-        out.append(f"  {n:4d}  {n / len(rows):5.1%}  {k:15s} {CODES.get(k, '')}")
+        out.append(f"  {n:4d}  {n / len(rows):5.1%}  实跑 {cl.get(k, 0):3d}  {k:15s} {CODES.get(k, '')}")
+    fc = collections.Counter((r.get("code"), r.get("fail_class")) for r in rows if r.get("fail_class"))
+    if fc:
+        out.append("\n抓取失败归类（实跑才有）：")
+        for (code, cls), n in fc.most_common():
+            ex = next(r.get("fail_line", "") for r in reversed(rows) if r.get("fail_class") == cls and r.get("code") == code)
+            out.append(f"  {n:4d}  {code:15s} {cls:16s} 例：{ex[:90]}")
     ok = [r for r in rows if r.get("code") == "ok"]
     if ok:
         p = collections.Counter(r.get("path") or "?" for r in ok)
@@ -261,6 +268,16 @@ def revise_report(dirs):
     return "\n".join(lines)
 
 
+def last_ok(path):
+    """最近一次实跑成功的时间与笔记（v2o status 用）。"""
+    rows = [r for r in load(path) if r.get("source") != "backfill"]
+    ok = [r for r in rows if r.get("code") == "ok"]
+    if not rows:
+        return "运行记录：还没有实跑记录"
+    s = f"最近一次实跑：{rows[-1].get('ts', '')[:16]}（{rows[-1].get('code')}）"
+    return s + (f"；最近一次成功：{ok[-1].get('ts', '')[:16]}" if ok else "；还没有成功过")
+
+
 def main():
     a = sys.argv[1:]
     cache = os.path.expanduser(os.environ.get("V2O_CACHE", "~/.cache/v2o"))
@@ -276,6 +293,8 @@ def main():
         print(f"回灌 {n} 条")
     elif a[0] == "revise":
         print(revise_report(a[1:]))
+    elif a[0] == "last":
+        print(last_ok(a[1] if len(a) > 1 else f"{cache}/runs.jsonl"))
     else:
         print(__doc__); sys.exit(2)
 

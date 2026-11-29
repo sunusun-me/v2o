@@ -1,0 +1,22 @@
+# 退出码唯一登记表（第五轮评审 #8）。tests/test_exit_codes.py 扫描脚本里写死的 sys.exit(N) / die(N / exit N，
+# 不在本表的（文件, 数字）组合会让测试失败。同一数字在不同阶段含义可以不同，以「文件」区分。
+# 文件	退出码	名字	含义
+*	0	ok	成功
+*	1	fail	一般失败
+*	2	usage	参数或用法错误
+bin/v2o	9	locked	另一个 v2o 正在运行
+scripts/v2o_run.py	10	dup	重复，已跳过（bin/v2o 映射成成功）
+scripts/v2o_run.py	7	paused	整批暂停（网关不可用 / 配置错误 / 内部错误）
+scripts/v2o_fetch.py	3	no_subs	所有来源都没有合格字幕 → fetch_no_subs
+scripts/v2o_fetch.py	4	download	下载失败 → fetch_download（fail_class 细分）
+scripts/v2o_fetch.py	5	cookie	cookie 过期或站点要求登录 → fetch_cookie
+scripts/r2o_fetch.py	4	clone	克隆失败 → fetch_clone
+scripts/v2o_finalize.py	5	dup	笔记重复，不写入（不是校验错误）
+scripts/v2o_llm.py	5	dup	笔记重复，不写入
+scripts/v2o_llm.py	6	gateway_down	网关不可用（连不上 / 5xx / 429 退避后仍失败）
+scripts/v2o_llm.py	7	config	配置错误（缺 key / 401 / 403 / 404 / 422 / 数值配置写错）
+scripts/v2o_llm.py	8	reject	只是这一条被网关拒绝
+scripts/v2o_llm.py	70	internal	内部错误
+scripts/v2o_canary.py	6	gateway_down	网关离线，canary 没有运行
+scripts/v2o_gateway.py	6	gateway_down	网关离线 / 拉起后未上线
+scripts/v2o_gateway.py	7	config	找不到网关程序或 detached-run

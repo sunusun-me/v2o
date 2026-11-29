@@ -29,7 +29,7 @@ W=$(python3 $SKILL/scripts/v2o_fetch.py "<URL>" --focus "<用户关心的角度�
 最后一行输出是工作目录 `~/.cache/v2o/<站点-id>/`。命中缓存就不会重下。
 字幕来源按顺序降级：yt-dlp 字幕 → Agent Reach（仅 B 站）→ 本地 ASR（mlx_whisper）。每个来源的产出都要过完整性检查（覆盖不到时长的 80%、起点过稀、倒序超过 5% 都算不合格），不合格就换下一个来源；不合格的字幕不会写进缓存。
 yt-dlp 遇到 412/429/567 限流时自动指数退避重试（默认最多 3 次，从 20 秒起，带抖动；`V2O_FETCH_RETRIES`、`V2O_FETCH_BACKOFF` 可调）。本地 ASR 按 10 分钟分块转写（`V2O_ASR_CHUNK`），每块的结果存进 `$W/asr_chunks/`，中途失败或被中断后重跑，只转写还没完成的块；已下载的 `audio.m4a` 会直接复用。
-退出码 3 = 所有来源都没有合格字幕（stderr 逐个列出原因）；4 = 下载失败（提示用户在 `~/.config/v2o/config.sh` 设 `V2O_COOKIES_BROWSER=chrome`）；5 = cookie 问题（B 站 SESSDATA 已过期，或站点要求登录 / 验证不是机器人），记为 `fetch_cookie`，提示用户重新导出 `V2O_COOKIES_FILE` 或运行 `agent-reach login bilibili`。cookie 过期本身不会拦下抓取，因为公开视频不登录也能抓；只有最终失败时才归到 cookie。失败就跳过该链接，继续下一个。
+退出码 3 = 所有来源都没有合格字幕（stderr 逐个列出原因）；4 = 下载失败（提示用户在 `~/.config/v2o/config.sh` 设 `V2O_COOKIES_BROWSER=chrome`）；5 = cookie 问题（B 站 SESSDATA 已过期，或 cookie 无效、站点要求登录），记为 `fetch_cookie`，提示用户重新导出 `V2O_COOKIES_FILE` 或运行 `agent-reach login bilibili`。cookie 过期本身不会拦下抓取，因为公开视频不登录也能抓；只有最终失败时才归到 cookie。yt-dlp 失败时按 stderr 归类，写进 `runs.jsonl` 的 `fail_class` / `fail_line`（截断到 200 字，去掉 cookie 值和家目录）：`rate_limit`、`bot_check`（YouTube「确认不是机器人」，不算 cookie）、`age_or_member`（会员专属 / 年龄限制 / 私享）、`unavailable`、`extractor_broken`、`network`、`cookie`、`other`；`bot_check` / `extractor_broken` 时若 yt-dlp 版本落后 30 天以上提示升级。`age_or_member`、`unavailable` 重试也不会成功，收件箱直接记满失败次数（不再自动重试）。`v2o stats` 列出各类别和例句。全部退出码登记在 `references/exit_codes.tsv`。失败就跳过该链接，继续下一个。
 
 ## 1.1 下载失败回退（通用）
 若 `v2o_fetch.py` 退出码 3/4，或 `yt-dlp` 报 `Unable to extract initial state`：
@@ -85,12 +85,12 @@ transcript 很长时按 `## [..]` 分块用 offset/limit 分段读，**不要只
 **网关预检**：视频链接在查重之后、抓取之前先连一次网关（`scripts/v2o_gateway.py`，GET `/api/status`，5 秒超时）。连不上就记 `gateway_down` 暂停整批，不抓字幕，提示「在 Terminal.app 里运行 `v2o gateway start`」；有任何 HTTP 响应都算在线，5xx、限流、鉴权仍按上表分流。`v2o canary` 开跑前同样预检，离线时退出 6，不跑评测、不写历史。`v2o status` 显示网关状态。`V2O_GATEWAY_DOWN=claude` 时跳过预检。
 `v2o gateway start` 用 `~/.agents/bin/detached-run` 在独立 tmux 会话里以 `PORT=<V2O_LLM_BASE 的端口> ./new-api` 拉起网关（目录 `V2O_GATEWAY_DIR`，默认 `~/Documents/Project/new-api`；任务名 `V2O_GATEWAY_JOB`，默认 new-api），最多等 30 秒确认上线。要比 Claude 会话活得久，请在 Terminal.app 里运行；运行期间 detached-run 用 `caffeinate -is` 阻止系统休眠。不用 launchd：launchd 作业没有「文稿」目录权限。
 
-**记录与观测**：每版草稿存进 `$W/drafts/`，过程记在 `$W/llm_log.json`，`result.json` 的 `engine` 字段标明实际引擎。每条链接的终态追加一行到 `$V2O_CACHE/runs.jsonl`（原因码、成功路径、各阶段耗时、初稿指标、修订守卫数值；`V2O_RUNS=0` 关闭），`v2o stats [--days N]` 汇总；质量漂移按时长分桶（<30 / 30–90 / ≥90 分钟）比较每分钟知识点、每个知识点的字数、每小时事实问题，每桶满 20 条实跑才比较。`v2o canary` 用 3 条固定缓存视频（`V2O_CANARY_IDS`）重跑 hy4，与它们各自的历史中位数比较，3 条平均落在 70%–140% 之外，或网关返回的模型名变了，就告警，用来发现模型被悄悄替换；历史在 `$V2O_CACHE/canary.jsonl`，网关不可用的那一轮不计入。终端里逐阶段显示进度，`~/.local/share/v2o/venv` 装了 rich 就原地刷新；定时任务只写日志。
+**记录与观测**：每版草稿存进 `$W/drafts/`，过程记在 `$W/llm_log.json`，`result.json` 的 `engine` 字段标明实际引擎。每条链接的终态追加一行到 `$V2O_CACHE/runs.jsonl`（原因码、成功路径、各阶段耗时、初稿指标、修订守卫数值；`V2O_RUNS=0` 关闭），`v2o stats [--days N]` 汇总；质量漂移按时长分桶（<30 / 30–90 / ≥90 分钟）比较每分钟知识点、每个知识点的字数、每小时事实问题，每桶满 20 条实跑才比较。`v2o canary` 用 3 条固定缓存视频（`V2O_CANARY_IDS`）各重跑 hy4 2 次（`V2O_CANARY_RUNS`），和**冻结基线**比较：基线是最近一次 `v2o canary rebase` 之后每条视频最早的 10 次成功，之后不再变；本批每次运行算 log(值 / 本视频基线中位数) 取平均，低于 −1.96·SE 才告警（知识点、字数两项，只看下降；σ 取基线实测，下限 0.08）。退出码非 0、模型名变了也告警；提示词或质检规则哈希和基线不同会注明——确认是有意改动后运行 `v2o canary rebase [原因]` 重设基线。历史在 `$V2O_CACHE/canary.jsonl`，网关不可用时不跑。`v2o status` 还显示最近一次实跑和最近一次成功的时间。终端里逐阶段显示进度，`~/.local/share/v2o/venv` 装了 rich 就原地刷新；定时任务只写日志。
 
 **常用开关**：`V2O_LLM_PROMPT` slim（默认）/ full；`V2O_LLM_REASONING` none（默认，A/B 实测快 3.4 倍、0 失控）/ retry / high；`V2O_LLM_MAX_TOKENS`（32000）、`V2O_LLM_READ_TIMEOUT`（120 秒）、`V2O_LLM_TOTAL_TIMEOUT`（900 秒）、`V2O_LLM_CTX`（模型上下文 token 数，默认 520000：实测 hy4 接受 52.4 万 token 输入；设 0 关闭预估）。
 
 **改动后怎么验证**：
-- `python3 tests/test_ladder.py`（假网关 + 假 claude 跑真 `bin/v2o`，需能绑定本地端口）、`test_lint.py`、`test_guard.py`、`test_fetch.py`、`test_runs.py`、`test_run.py`、`test_canary.py`、`test_gateway.py`，都不联网、不花额度。
+- `python3 tests/test_ladder.py`（假网关 + 假 claude 跑真 `bin/v2o`，需能绑定本地端口）、`test_lint.py`、`test_guard.py`、`test_fetch.py`、`test_runs.py`、`test_run.py`、`test_canary.py`、`test_gateway.py`、`test_card.py`、`test_exit_codes.py`，都不联网、不花额度。
 - 改提示词或阈值：`scripts/v2o_bench.py <输出目录> <缓存id>…` 用缓存字幕回归对比（只调 hy4，写临时 vault）。
 - 改质检规则：`V2O_VAULT=… python3 scripts/v2o_calib.py [hy4 笔记目录…]` 用 vault 里的 Claude 笔记做交换对照、时间切分留出、分层通过率和浅化削弱。
 

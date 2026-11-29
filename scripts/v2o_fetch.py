@@ -26,9 +26,65 @@ def log(*a):
 
 
 TRANSIENT = re.compile(r"HTTP Error (412|429|567)|Too Many Requests|rate.?limit", re.I)
-COOKIE_ERR = re.compile(r"Sign in to confirm|cookies? (?:are|is) (?:no longer valid|expired|invalid)|"
+COOKIE_ERR = re.compile(r"cookies? (?:are|is) (?:no longer valid|expired|invalid)|"
                         r"account cookies|login required|需要登录|登录后", re.I)
 COOKIE_BAD = []  # 本次抓取中发现的 cookie 问题（过期 / 站点要求登录）；最终失败时据此报退出码 5
+# 失败归类（第五轮评审 #2），按顺序匹配第一个；YouTube「确认不是机器人」单独成类，不再算 cookie 过期
+FAIL_CLASSES = [
+    ("rate_limit", re.compile(r"HTTP Error (412|429|567)|Too Many Requests|rate.?limit", re.I)),
+    ("bot_check", re.compile(r"not a bot|confirm you.?re not|bot detection|captcha", re.I)),
+    ("age_or_member", re.compile(r"confirm your age|age.?restrict|members.?only|join this channel|private video|"
+                                 r"premium|大会员|付费|仅.*可见", re.I)),
+    ("unavailable", re.compile(r"Video unavailable|has been removed|available in your country|geo.?restrict|"
+                               r"does not exist|404: Not Found|视频不见了|稿件不可见", re.I)),
+    ("extractor_broken", re.compile(r"Unable to extract|nsig|Requested format is not available|player response|"
+                                    r"KeyError|n challenge|signature", re.I)),
+    ("network", re.compile(r"timed? ?out|Temporary failure in name resolution|Name or service not known|"
+                           r"Connection (?:reset|refused)|Network is unreachable|SSL", re.I)),
+    ("cookie", COOKIE_ERR),
+]
+LAST_FAIL = {}  # 最近一次 yt-dlp 失败的归类，die() 时写到 V2O_FETCH_FAIL 指定的文件，供 runs.jsonl 记录
+STALE_DAYS = 30
+
+
+def classify(stderr):
+    """→ (类别, 关键行)。关键行取第一条匹配所在行（没有就取最后一条 ERROR 行或最后一行），截断到 200 字符，
+    去掉 cookie 值和本机家目录。"""
+    lines = [l.strip() for l in (stderr or "").splitlines() if l.strip()]
+    cls, key = "other", None
+    for name, rx in FAIL_CLASSES:
+        hit = next((l for l in lines if rx.search(l)), None)
+        if hit:
+            cls, key = name, hit
+            break
+    if key is None:
+        key = next((l for l in reversed(lines) if "ERROR" in l), lines[-1] if lines else "")
+    key = re.sub(r"(SESSDATA|bili_jct|SID|HSID|SSID|APISID|SAPISID|__Secure-[\w-]+|cookie)=\S+", r"\1=<…>", key, flags=re.I)
+    key = key.replace(os.path.expanduser("~"), "~")
+    return cls, key[:200]
+
+
+def ytdlp_age_days(ver):
+    """yt-dlp 版本号是日期（2026.10.26）→ 距今天数；认不出返回 None。"""
+    m = re.match(r"(\d{4})\.(\d{1,2})\.(\d{1,2})", ver or "")
+    return (date.today() - date(*map(int, m.groups()))).days if m else None
+
+
+def write_fail(code, msg=()):
+    p = os.environ.get("V2O_FETCH_FAIL")
+    if not p:
+        return
+    if not LAST_FAIL and msg:  # 不是 yt-dlp 报错（无字幕、ASR 失败等）：用 die 的说明归类
+        cls, key = classify(" ".join(str(m) for m in msg))
+        LAST_FAIL.update(fail_class=cls, fail_line=key)
+    if not LAST_FAIL:
+        return
+    try:
+        rec = dict(LAST_FAIL, fail_exit=code)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(rec, f, ensure_ascii=False)
+    except OSError:
+        pass
 
 
 def die(code, *msg):
@@ -38,12 +94,13 @@ def die(code, *msg):
     if code in (3, 4) and COOKIE_BAD:
         log("cookie 问题：", "；".join(COOKIE_BAD), "——重新导出 cookies.txt 或运行 agent-reach login bilibili 后重试")
         code = 5
+    write_fail(code, msg)
     sys.exit(code)
 
 
 def ytdlp(args, check=True):
     """调 yt-dlp。遇到 412/429/567 限流按指数退避（带抖动）重试，最多 FETCH_RETRIES 次（第四轮评审 #7）。"""
-    cmd = ["yt-dlp", "--no-warnings", "--no-playlist"] + cookie_args()
+    cmd = ["yt-dlp", "--no-playlist"] + cookie_args()  # 不加 --no-warnings：失败归类要看 warning（第五轮 #2）
     retries = int(os.environ.get("V2O_FETCH_RETRIES", "3"))
     base = float(os.environ.get("V2O_FETCH_BACKOFF", "20"))
     for i in range(retries + 1):
@@ -53,8 +110,22 @@ def ytdlp(args, check=True):
         wait = base * 2 ** i * random.uniform(0.8, 1.2)
         log(f"站点限流（{TRANSIENT.search(r.stderr)[0]}），{wait:.0f} 秒后第 {i + 1} 次重试")
         time.sleep(wait)
-    if r.returncode != 0 and COOKIE_ERR.search(r.stderr or ""):
-        COOKIE_BAD.append("站点要求登录或 cookie 无效")
+    if r.returncode != 0:
+        cls, key = classify(r.stderr)
+        LAST_FAIL.clear(); LAST_FAIL.update(fail_class=cls, fail_line=key)
+        if cls == "cookie":
+            COOKIE_BAD.append("站点要求登录或 cookie 无效")
+        elif cls == "bot_check":
+            log("站点要求验证不是机器人：设 V2O_COOKIES_BROWSER=chrome（用浏览器登录态）或升级 yt-dlp 后重试")
+        if cls in ("bot_check", "extractor_broken"):
+            try:
+                ver = subprocess.run(["yt-dlp", "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
+            except Exception:
+                ver = ""
+            age = ytdlp_age_days(ver)
+            LAST_FAIL.update(ytdlp=ver, ytdlp_age_days=age)
+            if age is not None and age > STALE_DAYS:
+                log(f"yt-dlp {ver} 已发布 {age} 天，站点改版后旧版常会失效：brew upgrade yt-dlp 或 pip install -U yt-dlp")
     if check and r.returncode != 0:
         die(4, r.stderr.strip()[-800:])
     return r

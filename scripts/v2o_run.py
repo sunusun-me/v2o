@@ -56,6 +56,16 @@ FETCH_WHY = {("video", 3): "无字幕或字幕不完整(详情见 v2o log；B �
              ("repo", 2): "不是有效的 GitHub 仓库链接", ("repo", 4): "克隆失败(私有仓库或网络问题)"}
 
 
+# 抓取失败归类 → 更具体的提示（第五轮 #2）；PERMANENT_FAIL 里的类别重试也不会成功，收件箱直接记满失败次数
+FAIL_HINT = {"age_or_member": "会员专属、年龄限制或私享视频(需要已加入会员的浏览器登录态：设 V2O_COOKIES_BROWSER)",
+             "unavailable": "视频已删除、不可见或有地区限制",
+             "bot_check": "站点要求验证不是机器人(设 V2O_COOKIES_BROWSER=chrome，或升级 yt-dlp)",
+             "extractor_broken": "yt-dlp 解析失败，站点可能改版(升级 yt-dlp：brew upgrade yt-dlp)",
+             "rate_limit": "站点限流，退避重试后仍失败(稍后再试，或加 --sleep)",
+             "network": "网络错误(超时或域名解析失败)"}
+PERMANENT_FAIL = {"age_or_member", "unavailable"}
+
+
 @dataclass
 class Result:
     status: str          # ok | dup | paused | fail
@@ -187,13 +197,24 @@ def process(url, focus="", origin=""):
         return pause(f"网关不可用（{gateway.root()} 连不上），已暂停，没有抓取；{gateway.START_HINT}后重跑，"
                      "或设 V2O_GATEWAY_DOWN=claude 改用 Claude", "gateway_down")
     refresh = ["--refresh"] if E.get("V2O_REFRESH") else []
+    ff = f"{CACHE}/.fetch_fail.json"  # v2o_fetch 失败时写入归类（fail_class / fail_line），记进 runs.jsonl
+    if os.path.exists(ff):
+        os.remove(ff)
     t0 = time.time()
-    rc, out = run(["python3", f"{SKILL}/scripts/{fetch}", url, "--focus", focus, *refresh], env=env)
+    rc, out = run(["python3", f"{SKILL}/scripts/{fetch}", url, "--focus", focus, *refresh], env=dict(env, V2O_FETCH_FAIL=ff))
     stage("fetch", rc, t0)
     W = (out.strip().splitlines() or [""])[-1]
     TRACE["W"] = W if os.path.isdir(W) else ""
     if rc != 0 or not os.path.isfile(f"{W}/{need}"):
-        return fail(FETCH_WHY.get((kind, rc), f"抓取失败 rc={rc}"), runs.FETCH_CODE.get((kind, rc), "fetch_other"))
+        try:
+            TRACE["fetch_fail"] = json.load(open(ff, encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        cls = TRACE.get("fetch_fail", {}).get("fail_class")
+        why = FETCH_WHY.get((kind, rc), f"抓取失败 rc={rc}")
+        if kind == "video" and cls in FAIL_HINT and rc != 5:
+            why = ("不再重试：" if cls in PERMANENT_FAIL else "") + FAIL_HINT[cls]
+        return fail(why, runs.FETCH_CODE.get((kind, rc), "fetch_other"))
     for f in ("result.json", "duplicate.txt"):
         if os.path.exists(f"{W}/{f}"):
             os.remove(f"{W}/{f}")
@@ -262,7 +283,8 @@ def main():
     r = process(url, sys.argv[2] if len(sys.argv) > 2 else "", sys.argv[3] if len(sys.argv) > 3 else "")
     if E.get("V2O_RUNS", "1") != "0":  # 结构化运行记录，v2o stats 读它
         runs.record(f"{CACHE}/runs.jsonl", W=TRACE["W"], url=url, kind=TRACE["kind"], status=r.status, code=r.code,
-                    path=r.path or None, stages=TRACE["stages"], secs=round(time.time() - t0, 1), source="live")
+                    path=r.path or None, stages=TRACE["stages"], secs=round(time.time() - t0, 1), source="live",
+                    **TRACE.get("fetch_fail", {}))
     if r.why:
         open(f"{CACHE}/.why", "w", encoding="utf-8").write(r.why + "\n")
     if r.name:
