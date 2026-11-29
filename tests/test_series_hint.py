@@ -73,6 +73,33 @@ class SeriesHint(unittest.TestCase):
         self.assertNotIn("NOFIELD0001", read(self.inbox))
         self.assertEqual(self.inbox_cmd("skip", self.inbox).returncode, 2)
 
+    def test_skip_keeps_series_mark_and_unskip_restores(self):  # 外部评审 #9
+        self.series()
+        self.assertEqual(self.inbox_cmd("skip", self.inbox, "--flagged").returncode, 0)
+        sk = read(f"{self.d}/skipped.md")
+        self.assertIn("<!-- v2o:series -->", [l for l in sk.splitlines() if "MEMBER00001" in l][0])
+        p = self.inbox_cmd("unskip", self.inbox, "https://youtu.be/MEMBER00001")  # 换一种写法也能认出来
+        self.assertEqual(p.returncode, 0, p.stderr); self.assertIn("已挪回收件箱 1 条", p.stdout)
+        t = read(self.inbox)
+        line = [l for l in t.split("## 已处理")[0].splitlines() if "MEMBER00001" in l][0]
+        self.assertIn("<!-- v2o:series -->", line); self.assertNotIn("v2o提示", line)  # 去掉提示，--flagged 不会再挑中
+        self.assertNotIn("MEMBER00001", read(f"{self.d}/skipped.md")); self.assertIn("PRIVATE0001", read(f"{self.d}/skipped.md"))
+        l = self.inbox_cmd("list", self.inbox).stdout
+        self.assertIn("https://www.youtube.com/watch?v=MEMBER00001\tseries", l)
+        self.assertIn("已挪回收件箱 1 条", self.inbox_cmd("unskip", self.inbox, "--all").stdout)
+        self.assertIn("没有匹配", self.inbox_cmd("unskip", self.inbox, "--all").stdout)
+        self.assertEqual(self.inbox_cmd("unskip", self.inbox).returncode, 2)
+
+    def test_out_lists_items_that_hit_max_failures(self):  # 外部评审 #3：出局条数在 status 里可见
+        self.series()
+        u = "https://www.youtube.com/watch?v=PUBLIC00001"
+        self.assertEqual(self.inbox_cmd("out", self.inbox).stdout, "")
+        for _ in range(3):
+            self.inbox_cmd("fail", self.inbox, u, "提炼未通过")
+        o = self.inbox_cmd("out", self.inbox).stdout
+        self.assertIn("出局：1 条", o); self.assertIn(u, o); self.assertIn("提炼未通过", o)
+        self.assertNotIn(u, self.inbox_cmd("list", self.inbox).stdout)
+
     def test_second_import_does_not_flag_again(self):
         self.series()
         self.assertNotIn("疑似会员专属", self.series().stdout)  # 已在收件箱：不重复提示

@@ -22,6 +22,7 @@ GitHub 仓库链接会自动生成源码解读：总览 + 模块笔记互链 + �
 | `v2o -s` | 检查博主名录（`V2O_CREATORS`）里的所有链接 |
 | `v2o skip --flagged` | 把导入时提示「疑似会员专属」的待办移到 `v2o-skipped.md`，不删除 |
 | `v2o skip <链接>` | 跳过指定链接 |
+| `v2o unskip <链接>` / `--all` | 从 `v2o-skipped.md` 挪回收件箱（合集标记保留） |
 
 - 首次导入前 10 条，之后只追加新视频。`--limit N` 改数量，`--all` 全部导入。
 - `v2o -s` 加 `--skip-flagged`：导入时直接不放进收件箱。

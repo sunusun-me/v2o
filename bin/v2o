@@ -15,6 +15,7 @@
 #   v2o retry ['<URL>']        清掉收件箱里的失败标记（不给链接就清全部），让它重新参与自动处理
 #   v2o skip --flagged|<链接>  把导入时提示「疑似会员专属」的待办（或指定链接）移到 v2o-skipped.md，不删除；
 #                              v2o -s 加 --skip-flagged 则导入时就不放进收件箱。字段缺失一律当作公开
+#   v2o unskip --all|<链接>    从 v2o-skipped.md 挪回收件箱（合集标记保留）
 #   v2o publish|-p [--dry-run] [--yes] [-m 说明] [--prune]  同步到 GitHub（测试通过才推送，不强推）
 #   v2o log [-f]               看日志；-f 实时跟随，本轮跑完自动退出
 #   v2o stats [--days N]       运行统计：原因码、成功路径、各阶段耗时、初稿质量漂移（读 $V2O_CACHE/runs.jsonl）
@@ -208,21 +209,18 @@ case "$1" in
           if python3 "$SKILL/scripts/v2o_inbox.py" has "$V2O_INBOX" "$1"; then echo "⚠️ 重复，收件箱里已有这个链接：$1"; exit 0; fi
           DUP="$(find_dup "$1")"
           if [ -n "$DUP" ]; then report_dup "$DUP" >/dev/null; exit 0; fi
-          printf -- '- %s\n' "$*" | python3 -c '
-import sys;p=sys.argv[1];line=sys.stdin.read()
-t=open(p,encoding="utf-8").read();k=t.find("## 已处理")
-t=t[:k]+line+"\n"+t[k:] if k>=0 else t.rstrip("\n")+"\n"+line
-open(p,"w",encoding="utf-8").write(t)' "$V2O_INBOX" && echo "已加入收件箱：$V2O_INBOX" ;;
+          python3 "$SKILL/scripts/v2o_inbox.py" add "$V2O_INBOX" "- $*" && echo "已加入收件箱：$V2O_INBOX" ;;
   inbox)  lock; say "== 收件箱 $V2O_INBOX =="
           python3 "$SKILL/scripts/v2o_inbox.py" list "$V2O_INBOX" | run_list inbox ;;
   outcome) shift; python3 "$SKILL/scripts/v2o_outcome.py" "${1:-report}" "${@:2}" ;;
   rate)   shift; python3 "$SKILL/scripts/v2o_outcome.py" rate "$@" ;;
   retry)  shift; python3 "$SKILL/scripts/v2o_inbox.py" retry "$V2O_INBOX" "$@" ;;
   status) echo "收件箱：$V2O_INBOX"; python3 "$SKILL/scripts/v2o_inbox.py" list "$V2O_INBOX" | cut -f1,3 | sed 's/^/  待办 /'
-          python3 "$SKILL/scripts/v2o_inbox.py" age "$V2O_INBOX"
+          python3 "$SKILL/scripts/v2o_inbox.py" age "$V2O_INBOX"; python3 "$SKILL/scripts/v2o_inbox.py" out "$V2O_INBOX"
           schedule; python3 "$SKILL/scripts/v2o_gateway.py" status
           python3 "$SKILL/scripts/v2o_runs.py" last "$V2O_CACHE/runs.jsonl"; echo "--- 最近日志 ---"; tail -n 15 "$LOG" 2>/dev/null ;;
   skip)   shift; python3 "$SKILL/scripts/v2o_inbox.py" skip "$V2O_INBOX" "$@" ;;
+  unskip) shift; python3 "$SKILL/scripts/v2o_inbox.py" unskip "$V2O_INBOX" "$@" ;;
   publish|-p) shift; python3 "$SKILL/scripts/v2o_publish.py" "$@" ;;
   log)    shift; show_log "${1:-}" ;;
   stats)  shift; python3 "$SKILL/scripts/v2o_runs.py" stats "$V2O_CACHE/runs.jsonl" "$@" ;;

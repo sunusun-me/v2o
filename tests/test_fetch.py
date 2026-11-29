@@ -234,6 +234,35 @@ class FailClassify(unittest.TestCase):  # 第五轮评审 #2：失败归类与�
         self.assertIn("没有合格字幕", r["fail_line"])
 
 
+class CacheIntegrity(unittest.TestCase):  # 外部评审 #4
+    def setUp(self):
+        self.W = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, self.W, True)
+
+    def put(self, name, text):
+        with open(f"{self.W}/{name}", "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def test_no_cache_is_not_a_problem(self):
+        self.assertEqual(F.cache_problems(self.W), [])
+
+    def test_good_cache_passes(self):
+        self.put("meta.json", '{"id": "x", "title": "t"}'); self.put("transcript.md", "[00:00] hi\n")
+        self.assertEqual(F.cache_problems(self.W), [])
+
+    def test_truncated_meta_and_empty_transcript_flagged(self):
+        self.put("meta.json", '{"id": "x", "ti'); self.put("transcript.md", "")
+        bad = F.cache_problems(self.W)
+        self.assertEqual(len(bad), 2, bad); self.assertTrue(bad[0].startswith("meta.json"))
+        self.put("meta.json", "[]")
+        self.assertIn("meta.json 缺 id / title", F.cache_problems(self.W))
+        os.remove(f"{self.W}/meta.json")
+        self.assertTrue(F.cache_problems(self.W)[0].startswith("meta.json 读不出"))
+
+    def test_atomic_write_leaves_no_tmp(self):
+        F.atomic_write(f"{self.W}/a.json", "{}")
+        self.assertEqual(sorted(os.listdir(self.W)), ["a.json"])
+
+
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "需要 ffmpeg")
 class ChunkedAsr(unittest.TestCase):  # 第四轮评审 #7：长音频分块转写，每块落盘，失败后只重跑缺的块
     def setUp(self):

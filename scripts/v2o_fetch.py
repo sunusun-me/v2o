@@ -44,6 +44,30 @@ FAIL_CLASSES = [
                            r"Connection (?:reset|refused)|Network is unreachable|SSL", re.I)),
     ("cookie", COOKIE_ERR),
 ]
+def atomic_write(p, text):
+    """写满、fsync 后再替换（外部评审 #4）：中途被杀也不会留下半截文件。"""
+    with open(p + ".tmp", "w", encoding="utf-8") as f:
+        f.write(text); f.flush(); os.fsync(f.fileno())
+    os.replace(p + ".tmp", p)
+
+
+def cache_problems(work):
+    """命中缓存前的完整性检查；返回问题列表，空表示可以复用（没有缓存也返回空，走正常抓取）。"""
+    t, m = f"{work}/transcript.md", f"{work}/meta.json"
+    if not os.path.exists(t):
+        return []
+    bad = []
+    try:
+        meta = json.load(open(m, encoding="utf-8"))
+        if not isinstance(meta, dict) or not (meta.get("id") or meta.get("title")):
+            bad.append("meta.json 缺 id / title")
+    except (OSError, ValueError) as e:
+        bad.append(f"meta.json 读不出（{type(e).__name__}）")
+    if os.path.getsize(t) == 0:
+        bad.append("transcript.md 是空的")
+    return bad
+
+
 LAST_FAIL = {}  # 最近一次 yt-dlp 失败的归类，die() 时写到 V2O_FETCH_FAIL 指定的文件，供 runs.jsonl 记录
 STALE_DAYS = 30
 
@@ -494,6 +518,12 @@ def main():
         log("提醒：" + exp + "，B 站字幕可能取不到")
         COOKIE_BAD.append(exp)
 
+    bad = [] if a.refresh else cache_problems(work)
+    if bad:  # 外部评审 #4：命中缓存也要核对，损坏的文件删掉重抓，不把坏数据交给后面
+        log("缓存损坏，重新抓取:", "；".join(bad))
+        for f in ("transcript.md", "ctx.json") + (("meta.json",) if any(b.startswith("meta.json") for b in bad) else ()):
+            if os.path.exists(f"{work}/{f}"):
+                os.remove(f"{work}/{f}")
     if a.refresh or not os.path.exists(f"{work}/transcript.md"):
         if a.refresh or not os.path.exists(meta_p) or os.path.getsize(meta_p) == 0:
             r = ytdlp(["--skip-download", "--dump-single-json", a.url], check=False)
@@ -506,7 +536,7 @@ def main():
                 if not m:
                     die(4)  # 不留空缓存
                 raw = json.dumps(m, ensure_ascii=False)
-            open(meta_p, "w").write(raw)
+            atomic_write(meta_p, raw)
         meta = json.load(open(meta_p))
         lang, kind = pick_lang(meta)
         dur = int(meta.get("duration") or 0)
@@ -519,14 +549,15 @@ def main():
         lines, kind, lang, why = pick_source(srcs, dur)
         if lines is None:  # 不写 transcript.md，下次重跑会重新抓取，不会把残缺字幕留在缓存里
             die(3, why)
-        open(f"{work}/transcript.md", "w", encoding="utf-8").write(
-            build_transcript(lines, meta.get("chapters"), meta.get("duration")))
+        atomic_write(f"{work}/transcript.md", build_transcript(lines, meta.get("chapters"), meta.get("duration")))
         sub_info = {"lang": lang, "kind": kind}
     else:
         log("命中缓存:", work)
         meta = json.load(open(meta_p))
-        sub_info = (json.load(open(f"{work}/ctx.json")).get("subtitle")
-                    if os.path.exists(f"{work}/ctx.json") else {})
+        try:
+            sub_info = json.load(open(f"{work}/ctx.json", encoding="utf-8")).get("subtitle") or {}
+        except (OSError, ValueError, AttributeError):
+            sub_info = {}
 
     up = meta.get("upload_date") or ""
     ctx = {
@@ -547,7 +578,7 @@ def main():
         "work": work,
         "transcript_chars": os.path.getsize(f"{work}/transcript.md"),
     }
-    json.dump(ctx, open(f"{work}/ctx.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    atomic_write(f"{work}/ctx.json", json.dumps(ctx, ensure_ascii=False, indent=2))
     print(work)
 
 

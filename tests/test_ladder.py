@@ -236,6 +236,35 @@ class Ladder(unittest.TestCase):
         self.assertGreater(r.get("ytdlp_age_days") or 0, 1000)
         self.assertEqual(claude, [])
 
+    def test_network_failure_pauses_batch_without_strikes(self):  # 外部评审 #3：环境故障不连累条目出局
+        def prep(home):
+            with open(f"{home}/bin/yt-dlp", "w") as f:
+                f.write("#!/bin/sh\necho \"ERROR: [youtube] NEWVID00003: Read timed out.\" >&2; exit 1\n")
+            with open(f"{home}/videos.md", "w") as f:
+                f.write("# 收件箱\n\n- https://www.youtube.com/watch?v=NEWVID00003\n"
+                        "- https://www.youtube.com/watch?v=NEWVID00004\n\n## 已处理\n")
+        gw = Gateway(["ok"]); self.addCleanup(gw.close)
+        p, claude, notes = self.run_v2o(gw.port, prep=prep, args=["inbox"], extra_env={"V2O_FETCH_BACKOFF": "0"})
+        rs = self.runs()
+        self.assertEqual(len(rs), 1)  # 第一条就暂停，第二条没有尝试
+        self.assertEqual((rs[0]["status"], rs[0].get("fail_class")), ("paused", "network"))
+        inbox = open(f"{self.home}/videos.md").read()
+        self.assertNotIn("失败", inbox)
+        self.assertIn("NEWVID00003", inbox.split("## 已处理")[0]); self.assertIn("NEWVID00004", inbox.split("## 已处理")[0])
+        self.assertIn("环境故障", p.stdout + p.stderr)
+        self.assertEqual(claude, [])
+
+    def test_corrupt_cached_meta_is_refetched(self):  # 外部评审 #4：命中缓存也核对，坏的 meta.json 不被复用
+        def prep(home):
+            open(f"{home}/cache/youtube-TESTVID0001/meta.json", "w").write('{"id": "TESTVID0001", "tit')
+        gw = Gateway(["ok"]); self.addCleanup(gw.close)
+        p, claude, notes = self.run_v2o(gw.port, prep=prep)
+        c = f"{self.home}/cache/youtube-TESTVID0001"
+        self.assertFalse(os.path.exists(f"{c}/meta.json")); self.assertFalse(os.path.exists(f"{c}/transcript.md"))  # 坏缓存已清掉
+        r = self.runs()[0]
+        self.assertEqual(r["status"], "fail"); self.assertTrue(r["code"].startswith("fetch_"))  # 假 yt-dlp 抓不到 → 抓取失败，而不是拿坏缓存继续
+        self.assertEqual(claude, [])
+
     def test_members_only_not_retried_in_inbox(self):  # 实测：历史 9 条 YouTube 下载失败全是会员专属
         def prep(home):
             with open(f"{home}/bin/yt-dlp", "w") as f:

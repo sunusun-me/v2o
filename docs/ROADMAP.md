@@ -426,3 +426,11 @@
 - 真实 vault 补基线：缓存 45 份 result.json，跟踪 42 篇，全部「没动」（基线就是现在）。跳过 3 份：2 份是测试时写到临时 vault 的 canary 输出，1 份是仓库笔记。补基线时发现并修了两个查找问题：按链接查会命中收件箱 `videos.md`（改为只认 frontmatter `source`）；R4KL 在 vault 里的文件名和 result.json 不同（改为再按 ctx.json 的链接找）。
 - 测试：新增 `test_outcome.py` 8 个（没动、小改 / 大改、挪动 + status 变化、改名按 source 找回、收件箱提到链接不算笔记、删除、rate、snap 不抛异常）；fetch +1、ladder +1。全部 159 个通过。
 
+## 第七轮评审修复（2026-11-29）
+
+- publish（#1 #2 #6 #8）：只同步 `bin/ scripts/ tests/ references/ docs/` 与根目录 `*.md`、`.gitignore`，以 `.` 开头的路径不发；有符号链接直接停。敏感扫描用 `--no-color -U0`，按 hunk 逐行判断（内容以 `++` 开头也照扫），补 `sk-ant-`、`ghp_`、`github_pat_`、AKIA、AIza、JWT、私钥头、Netscape cookies.txt 行。上次本机发布后远端有别处提交 → 列出并停，`--accept-remote` 才继续。`--prune` 只删「本机发布过、后来删掉」的文件（状态 `~/.config/v2o/published.json`，没加 `--prune` 时仍保留这些文件的记录）。每个测试文件需 `Ran N>0` 且不是全跳过。
+- 收件箱（#4 #9）：`write()` fsync + 核对大小后替换；`v2o add` 改走 `v2o_inbox.py add`。`skip` 把合集标记带进排除文件；`v2o unskip <链接>|--all` 挪回（去掉提示，保留合集标记）。
+- 抓取（#3 #4）：yt-dlp 失败归类为 network / rate_limit 时 `v2o_run` 整批暂停（退出 7），本条和后面的条目留在收件箱、不记失败次数。命中缓存前 `cache_problems()` 核对 meta.json 能解析且有 id/title、transcript.md 非空，坏了删掉重抓；meta.json / transcript.md / ctx.json 改为原子写入。`v2o status` 增加「出局：N 条」。
+- 测试：publish 14 → 21，ladder 34 → 36，fetch 28 → 32，series_hint 5 → 7。全部 193 个通过。
+- publish 发布前检查技能目录所在 git 仓库：白名单内有未提交（含未跟踪）的改动就列出并停，`--allow-dirty` 才继续。起因：首次真实发布时另一个会话正改 `bin/v2o`，其未登记的 `exit $?` 让 test_exit_codes 失败，碰巧拦下；不能依赖碰巧。test_publish 21 → 22。
+- 未做：真实 `v2o publish` 推送（等用户确认）；canary / outcome 建议暂缓。

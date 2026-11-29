@@ -67,6 +67,8 @@ FAIL_HINT = {"age_or_member": "会员专属、年龄限制或私享视频(需要
              "rate_limit": "站点限流，退避重试后仍失败(稍后再试，或加 --sleep)",
              "network": "网络错误(超时或域名解析失败)"}
 PERMANENT_FAIL = {"age_or_member", "unavailable"}
+# 外部评审 #3：网络 / 限流是环境故障，换下一条也一样失败；整批暂停、不记本条失败次数，免得好链接被连累出局
+ENV_FAIL = {"network", "rate_limit"}
 
 
 @dataclass
@@ -217,6 +219,9 @@ def process(url, focus="", origin=""):
             pass
         cls = TRACE.get("fetch_fail", {}).get("fail_class")
         why = FETCH_WHY.get((kind, rc), f"抓取失败 rc={rc}")
+        if kind == "video" and cls in ENV_FAIL and rc != 5:
+            return pause(f"{FAIL_HINT[cls]}，属于环境故障：本条和之后的条目留在收件箱、不记失败次数；恢复后重跑",
+                         runs.FETCH_CODE.get((kind, rc), "fetch_other"))
         if kind == "video" and cls in FAIL_HINT and rc != 5:
             why = ("永久失败：" if cls in PERMANENT_FAIL else "") + FAIL_HINT[cls]
         return fail(why, runs.FETCH_CODE.get((kind, rc), "fetch_other"))

@@ -57,7 +57,7 @@
 | ★ 退出码新扫描 | 抓出一个真实漏登记：`v2o_series.py` 的 `sys.exit(4 if failed else 0)` |
 | 端到端 | 22 分–3.5 小时的中英文视频，经真实网关每条 35–85 秒 |
 
-测试 159 个，全部通过（2026-11-29 实跑）：`test_ladder.py` 34、`test_lint.py` 33、`test_guard.py` 13、`test_fetch.py` 28、`test_runs.py` 8、`test_run.py` 3、`test_canary.py` 15、`test_gateway.py` 8、`test_card.py` 3、`test_exit_codes.py` 3、`test_series.py` 3、`test_outcome.py` 8。
+测试 193 个，全部通过（2026-11-29 第七轮修复后实跑，另加 `test_publish.py` 21、`test_series_hint.py` 7）；第六轮时为 159 个：`test_ladder.py` 34、`test_lint.py` 33、`test_guard.py` 13、`test_fetch.py` 28、`test_runs.py` 8、`test_run.py` 3、`test_canary.py` 15、`test_gateway.py` 8、`test_card.py` 3、`test_exit_codes.py` 3、`test_series.py` 3、`test_outcome.py` 8。
 
 ## 4. 前六轮建议的处理（不必再提）
 
@@ -82,6 +82,9 @@
 | 6 | #4 导入时跳过 subscriber_only；#5 政策未记录时不发 focus | ✅ 上游是 Nous portal 不是 OpenRouter；政策本身待用户核对 |
 | 6 | #6 深度指标 AUC 实验（自然负样本 + 对抗灌水 + 按语言分开 + 30 篇人工）；#7 `kind` 必填 + 一致性校验 | ⏸ 按评审设计另做 |
 | 1–4 | 多模型筛选；剩余重构（`Finding` 结构、`llm_client`） | ⏸ |
+| 7 | #1 publish 敏感扫描（关颜色、逐行解析、补密钥形态）；#2 白名单同步 + 符号链接即停；#6 远端有别处提交时停下；#8 `--prune` 只删本机发布过的、每个测试文件必须真跑用例 | ✅ |
+| 7 | #3 网络 / 限流整批暂停不记失败、status 显示出局；#4 收件箱与抓取缓存原子写入、命中缓存核对 meta.json / transcript.md；#9 排除保留合集标记 + `v2o unskip` | ✅ |
+| 7 | canary、outcome 相关建议 | ⏸ 暂缓；历史不重写 |
 
 ## 5. 这一轮想听意见的问题
 
