@@ -1,15 +1,66 @@
 # v2o — 视频 / GitHub 仓库 → Obsidian 知识笔记 + Canvas
 
-把 YouTube / B 站视频（或 GitHub 仓库）提炼成带 frontmatter、callout、`[[双链]]`、可点击时间戳的中文 Obsidian 笔记，并生成配套 Canvas。
+把 YouTube / B 站视频（或 GitHub 仓库）提炼成中文 Obsidian 笔记：frontmatter、callout、`[[双链]]`、可点击的时间戳，外加一张配套的 Canvas。
 
-- 起草默认用免费网关模型 hy4（OpenAI 兼容接口），确定性质检 + 修订，失败时 Claude 两级兜底（sonnet 修稿 → opus 重写）。
-- 脚本做确定性的事（抓字幕、查重、校验、Canvas 布局、写入），模型只写 `note.md` 和 `canvas_spec.json`。
+分工原则：**脚本做确定性的事**（抓字幕、查重、质检、校验、Canvas 布局、写入），**模型只写两个文件**（`note.md`、`canvas_spec.json`）。起草默认用免费网关模型 hy4，Claude 只做兜底。
+
+## 用法
 
 ```bash
-v2o '<URL>'          # 立即处理
-v2o add '<URL>'      # 放进收件箱
-v2o inbox            # 处理收件箱
-v2o -s '<合集链接>'   # 合集追加
+v2o                         # 处理剪贴板里的链接
+v2o '<URL>' ['<URL>' …]     # 立即处理（zsh 里链接要加单引号）
+v2o add '<URL>' [关注点]    # 放进收件箱
+v2o inbox                   # 处理收件箱里所有待办
+v2o -s '<合集链接>'          # 合集追加：只把新视频放进收件箱
+v2o status                  # 收件箱待办 + 最近一次运行日志
+v2o log [-f]                # 看日志
+v2o stats [--days N]        # 运行统计：原因码、成功路径、各阶段耗时、质量漂移
+v2o fetch '<URL>'           # 只抓取，不调模型（调试用）
+v2o schedule on|off         # 每日定时处理收件箱
 ```
 
-配置在 `~/.config/v2o/config.sh`（`V2O_VAULT`、`V2O_ENGINE`、`V2O_LLM_MODEL` 等）。设计与实测数据见 [docs/REVIEW.md](docs/REVIEW.md)，完整流程见 [SKILL.md](SKILL.md)。
+选项：`--refresh` 重新下载字幕，`--force` 重复时仍处理（另存为 `(2)`），`--sleep N` 每条之间等 N 秒（防 B 站 567 限流）。
+
+## 配置
+
+`~/.config/v2o/config.sh`：`V2O_VAULT`（vault 路径）、`V2O_ENGINE`（hy4 / claude）、`V2O_LLM_MODEL`、`V2O_LLM_BASE`、`V2O_COOKIES_BROWSER` / `V2O_COOKIES_FILE` 等。网关 key 放 `~/.config/v2o/llm.key`。全部开关见 [SKILL.md](SKILL.md) 第 2.5 节。
+
+## 流程
+
+```
+查重 → 抓字幕（yt-dlp → Agent Reach[B 站] → 本地 ASR，每个来源都过完整性检查，不合格就降级）
+     → hy4 起草 → 质检（啰嗦 / 覆盖与深度 / 事实与引用）→ 一轮修订（两层守卫）
+     → 确定性整理（双链、Canvas、叙事类标题）→ finalize 校验写入（失败回喂 hy4 修错 ≤2 轮）
+     → 仍失败：Claude sonnet 修稿 → Claude opus 重写
+```
+
+- **失败分流**：网关不可用、配置错误、内部错误时整批暂停，不调 Claude；单条视频被网关拒绝时只影响这一条。
+- **Claude 兜底的权限**：`--restricted`，文件工具只限工作目录，Bash 只放行 finalize，剔除密钥环境变量。用真实 Claude 测过，越界读写和执行代码的尝试全部被拒，见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+- **运行记录**：每条链接的终态写进 `~/.cache/v2o/runs.jsonl`，`v2o stats` 汇总。
+
+## 测试与评测
+
+```bash
+python3 tests/test_ladder.py    # 假网关 + 假 claude 跑真 bin/v2o（需能绑定本地端口）
+python3 tests/test_lint.py      # 质检规则
+python3 tests/test_guard.py     # 修订守卫、双链裁剪、Canvas 整理
+python3 tests/test_fetch.py     # 字幕完整性检查、来源降级、Agent Reach 字段校验
+python3 tests/test_runs.py      # 运行记录与统计
+```
+
+以上测试都不联网、不花额度。另有：
+- `scripts/v2o_bench.py <输出目录> <缓存id>…`：用缓存字幕批量跑 hy4，对比改提示词或阈值前后的效果。
+- `scripts/v2o_calib.py`：用 vault 里的 Claude 笔记验证质检门槛（交换对照、时间切分留出、分层、浅化削弱）。
+- `tests/canary_claude.py`：真实 Claude 的权限金丝雀测试，**会花少量额度**，手动运行。
+
+## 文档
+
+| 文件 | 内容 |
+|---|---|
+| [SKILL.md](SKILL.md) | 完整流程（给 Claude 的技能说明，也是开关和退出码的权威说明） |
+| [REPO.md](REPO.md) | GitHub 仓库 → 笔记的流程 |
+| [references/prompt-llm.md](references/prompt-llm.md) | hy4 的任务说明（写作规则改这份） |
+| [references/playbook-agent.md](references/playbook-agent.md) | Claude 兜底的作业手册 |
+| [references/tutorial-beginner.md](references/tutorial-beginner.md) | 新手教程 |
+| [docs/REVIEW.md](docs/REVIEW.md) | 给外部评审的说明包 |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 三轮评审建议的核实、实测证据与处理结果 |

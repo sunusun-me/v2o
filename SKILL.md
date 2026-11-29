@@ -27,7 +27,8 @@ description: 把视频链接（YouTube/Bilibili 等）或 GitHub 仓库链接提
 W=$(python3 $SKILL/scripts/v2o_fetch.py "<URL>" --focus "<用户关心的角度，可空>")
 ```
 最后一行输出是工作目录 `~/.cache/v2o/<站点-id>/`。命中缓存就不会重下。
-退出码 3 = 无字幕（且没装 mlx_whisper），4 = 下载失败（提示用户在 `~/.config/v2o/config.sh` 设 `V2O_COOKIES_BROWSER=chrome`）。失败就跳过该链接，继续下一个。
+字幕来源按顺序降级：yt-dlp 字幕 → Agent Reach（仅 B 站）→ 本地 ASR（mlx_whisper）。每个来源的产出都要过完整性检查（覆盖不到时长的 80%、起点过稀、倒序超过 5% 都算不合格），不合格就换下一个来源；不合格的字幕不会写进缓存。
+退出码 3 = 所有来源都没有合格字幕（stderr 逐个列出原因），4 = 下载失败（提示用户在 `~/.config/v2o/config.sh` 设 `V2O_COOKIES_BROWSER=chrome`；B 站返回 567 是限流，稍后重试或加 `--sleep`）。失败就跳过该链接，继续下一个。
 
 ## 1.1 下载失败回退（通用）
 若 `v2o_fetch.py` 退出码 3/4，或 `yt-dlp` 报 `Unable to extract initial state`：
@@ -52,14 +53,42 @@ W=$(python3 $SKILL/scripts/v2o_fetch.py "<URL>" --focus "<用户关心的角度�
 transcript 很长时按 `## [..]` 分块用 offset/limit 分段读，**不要只读开头就动笔**。
 
 ## 2.5 引擎（无头 `v2o` 命令）
-视频默认 `V2O_ENGINE=hy4`：`scripts/v2o_llm.py` 经 new-api 网关调 hy4 起草 → `v2o_lint.py <note> <W>` 质检三类问题：啰嗦（补充/套话/重复句/callout 超额）、遗漏（正文低于字幕字数的 40%，或某时段没有任何时间戳）、事实锚定（数字/外文词/带「·」人名在字幕里找不到，且该行没标「补充/待核实」）→ 有问题时做一轮修订（守卫：时间戳覆盖 ≥90%、知识点不减、问题数下降、过 finalize，否则保留草稿）→ finalize 修错 ≤2 轮。
-仍失败时两级兜底：先让 Claude（`V2O_REPAIR_MODEL`，默认 sonnet）只按 finalize 报错修 hy4 稿；还不行才由 `V2O_MODEL` 从字幕完整重写。`V2O_REPAIR_MODEL=off` 跳过修稿。
-单条链接的处理阶梯在 `scripts/v2o_run.py`（bin/v2o 只做参数解析与收件箱）。`v2o_llm.py` 退出码：6 网关不可用（连不上 / 5xx / 429）、7 配置错误（缺 key / 401 / 403 / 404 / 422，或两次 400 且最小探针也失败）、8 只是这一条被拒（两次 400 但探针正常，或超过 `V2O_LLM_CTX` 预估；直接 Claude 重写，失败只记本条）、70 内部错误、1 没有稿子、2 有稿未过校验。每条链接的终态写进 `$V2O_CACHE/runs.jsonl`（原因码、阶段耗时、初稿指标），`v2o stats` 汇总。Claude 兜底以 `--restricted` 运行：文件工具只限工作目录，Bash 只放行 finalize，环境变量里的网关 key、cookie 等密钥被剔除。6 和 7 默认暂停：本条及之后的链接留在收件箱、不记失败次数、不调 Claude（6 可用 `V2O_GATEWAY_DOWN=claude` 改为回退）。2 先 Claude 修稿再重写；1 直接重写（此前已用关推理的 hy4 免费重试过一次）。
-任务说明 `V2O_LLM_PROMPT`：slim（默认，`references/prompt-llm.md`，无工具单次调用专用，改写作规则改这份）/ full（SKILL 摘录 + 作业手册）。
-推理模式 `V2O_LLM_REASONING`：none（默认；A/B 实测快 3.4 倍、0 失控、内容量持平）/ retry（首次带推理、重试关推理）/ high；关推理用 `reasoning_effort: "none"`。改阶梯后跑 `python3 tests/test_ladder.py`（假网关 + 假 claude，需能绑定本地端口）。
-在终端里运行时逐阶段显示进度（hy4 流式 token 数、质检、修订、校验写入）；`~/.local/share/v2o/venv` 装了 rich 就原地刷新，否则纯文本；定时任务只写日志。
-改提示词或阈值后用 `scripts/v2o_bench.py <输出目录> <缓存id>…` 拿缓存字幕回归对比（只调 hy4，写临时 vault）。
-每版草稿存进 `$W/drafts/`，过程记录在 `$W/llm_log.json`，`result.json` 的 `engine` 字段标明实际引擎。网关 key 放 `~/.config/v2o/llm.key`。`V2O_ENGINE=claude` 只用 Claude；仓库链接始终用 Claude。
+处理阶梯在 `scripts/v2o_run.py`（`bin/v2o` 只做参数解析、收件箱和锁）：查重 → 抓取 → hy4 起草 → 按退出码分流到 Claude 兜底。视频默认 `V2O_ENGINE=hy4`；`V2O_ENGINE=claude` 只用 Claude；仓库链接始终用 Claude。
+
+**hy4 这一级**（`scripts/v2o_llm.py`，经 new-api 网关，key 放 `~/.config/v2o/llm.key`）：
+1. 起草：任务卡 = `references/prompt-llm.md` + 输出协议 + 同频道笔记名 + ctx + 整份字幕；流式，`reasoning_effort: "none"`；没按协议输出就重试一次。
+2. 质检（`v2o_lint.py`，确定性）：
+   - 啰嗦：「补充」超过 15 处、套话、近似重复句、每节 callout 超额。
+   - 覆盖与深度：每 10 分钟至少 1 个知识点；连续无引用不超过 8 分钟；知识点数 ≥ min(25, 14 + 0.05×分钟, 分钟)；知识点块字数中位数 ≥ 80。
+   - 事实与引用：数字按数值比较、外文按词比较、近形音译人名；时间戳必须是字幕行首（±5 秒）；知识点里的数字和外文词至少一半落在所引时间前 2 分钟到后 6 分钟内。
+3. 修订：有问题时做一轮修订。守卫分两层：先硬保留（时间戳 ≥95%、双链 ≥90%、知识点标题 ≥90%、字幕里的数字 ≥95%、正文不少于 min(1500, 草稿的 60%)），再要求确有改善；不满足就保留草稿。
+4. 确定性整理（每次 finalize 前）：双链超过 30 个裁到 25；Canvas 每模块最多 6 个知识点、删掉悬空关系；叙事类笔记（正文有「不是已核实事实」声明）的标题补成以「叙事拆解」结尾。
+5. finalize 硬校验，失败把报错回喂 hy4 修错，最多 2 轮。
+
+**`v2o_llm.py` 退出码与去向**：
+
+| 退出码 | 含义 | 去向 |
+|---|---|---|
+| 0 | 已写入 | 完成 |
+| 6 | 网关不可用（连不上 / 5xx / 429 退避后仍失败） | 整批暂停，不调 Claude（`V2O_GATEWAY_DOWN=claude` 改为回退） |
+| 7 | 配置错误（缺 key、401/403/404/422、两次 400 且最小探针也失败、数值配置写错） | 整批暂停，不调 Claude |
+| 70 | 内部错误 | 整批暂停，不调 Claude |
+| 8 | 只是这一条被拒（两次 400 但探针正常，或超过 `V2O_LLM_CTX` 预估） | Claude 重写；失败只记本条，继续下一条 |
+| 2 | 有稿但没过 finalize | Claude 修稿（`V2O_REPAIR_MODEL`，默认 sonnet，`off` 跳过）→ 再不行 Claude 重写（`V2O_MODEL`，默认 opus） |
+| 1 | 没有稿子 | Claude 重写 |
+
+暂停时本条及之后的链接留在收件箱，不记失败次数。
+
+**Claude 兜底的权限**：以 `--restricted --permission-prompts none` 运行，不给 `--add-dir`。文件工具只能用在工作目录 `$W` 里；Bash 只放行 finalize 一条命令；skill 文档以只读副本放在 `$W/_skill/`，vault 笔记名清单放在 `$W/vault_index.txt`；环境变量里名字含 KEY/TOKEN/SECRET/COOKIE 等的被剔除（Claude 自己登录要用的保留）；`V2O_CLAUDE_BUDGET` 可设单次预算上限。真实 Claude 金丝雀测试见 `tests/canary_claude.py`（会花少量额度）。
+
+**记录与观测**：每版草稿存进 `$W/drafts/`，过程记在 `$W/llm_log.json`，`result.json` 的 `engine` 字段标明实际引擎。每条链接的终态追加一行到 `$V2O_CACHE/runs.jsonl`（原因码、成功路径、各阶段耗时、初稿指标、修订守卫数值；`V2O_RUNS=0` 关闭），`v2o stats [--days N]` 汇总并提示质量漂移。终端里逐阶段显示进度，`~/.local/share/v2o/venv` 装了 rich 就原地刷新；定时任务只写日志。
+
+**常用开关**：`V2O_LLM_PROMPT` slim（默认）/ full；`V2O_LLM_REASONING` none（默认，A/B 实测快 3.4 倍、0 失控）/ retry / high；`V2O_LLM_MAX_TOKENS`（32000）、`V2O_LLM_READ_TIMEOUT`（120 秒）、`V2O_LLM_TOTAL_TIMEOUT`（900 秒）、`V2O_LLM_CTX`（模型上下文 token 数，默认 0 = 不预估）。
+
+**改动后怎么验证**：
+- `python3 tests/test_ladder.py`（假网关 + 假 claude 跑真 `bin/v2o`，需能绑定本地端口）、`test_lint.py`、`test_guard.py`、`test_fetch.py`、`test_runs.py`，都不联网、不花额度。
+- 改提示词或阈值：`scripts/v2o_bench.py <输出目录> <缓存id>…` 用缓存字幕回归对比（只调 hy4，写临时 vault）。
+- 改质检规则：`V2O_VAULT=… python3 scripts/v2o_calib.py [hy4 笔记目录…]` 用 vault 里的 Claude 笔记做交换对照、时间切分留出、分层通过率和浅化削弱。
 
 ## 3. 两遍提炼（深度来源）
 > 执行 agent（如 Hermes / hy4-flash）第一次做提炼前，先读 `references/playbook-agent.md`（逐条自检清单 + finalize 全部硬校验 + 修错表）。给人看的入门教材是 `references/tutorial-beginner.md`。
