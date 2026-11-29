@@ -66,4 +66,4 @@ python3 tests/test_canary.py    # canary 判定
 | [references/playbook-agent.md](references/playbook-agent.md) | Claude 兜底的作业手册 |
 | [references/tutorial-beginner.md](references/tutorial-beginner.md) | 新手教程 |
 | [docs/REVIEW.md](docs/REVIEW.md) | 给外部评审的说明包 |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | 三轮评审建议的核实、实测证据与处理结果 |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 四轮评审建议的核实、实测证据与处理结果；第五轮准备 |
