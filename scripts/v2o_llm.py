@@ -29,7 +29,7 @@ import json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from v2o_lint import lint  # noqa: E402
+from v2o_lint import body_of, kp_titles, links, lint, load_work, num_values, trim_links  # noqa: E402
 from v2o_ui import ui  # noqa: E402
 
 BASE = os.environ.get("V2O_LLM_BASE", "http://127.0.0.1:3002/v1").rstrip("/")
@@ -145,6 +145,15 @@ def parse(txt):
     return note, cj
 
 
+def vault_names(ctx):
+    """同频道已有笔记的文件名（双链裁剪时优先保留）。"""
+    if not VAULT or not os.path.isdir(VAULT):
+        return []
+    p = subprocess.run(["rg", "-l", "--glob", "*.md", "-F", f'channel: "{ctx.get("channel", "")}"', VAULT],
+                       capture_output=True, text=True)
+    return [os.path.basename(x)[:-3] for x in p.stdout.split()]
+
+
 def vault_hits(ctx):
     """同频道已有笔记，供双链。只读 vault。"""
     if not VAULT or not os.path.isdir(VAULT):
@@ -173,6 +182,29 @@ def build_card(W, ctx):
             f"【SKILL 第 3–5 步原文】\n{s3}\n\n【作业手册】\n{play}\n\n{tail}")
 
 
+def fix_canvas(cj):
+    """确定性整理 canvas_spec：每个模块最多保留 6 个知识点（多出的只是不上图，笔记里仍在），
+    删除指向不存在知识点的关系。JSON 不合法时原样返回，交给 finalize 报错。返回 (新 JSON 文本, 改动说明)。"""
+    try:
+        spec = json.loads(cj)
+        secs = spec["sections"]
+    except (ValueError, KeyError, TypeError):
+        return cj, []
+    notes = []
+    for sec in secs:
+        pts = sec.get("points") or []
+        if len(pts) > 6:
+            notes.append(f"「{sec.get('title', '')}」{len(pts)}→6")
+            sec["points"] = pts[:6]
+    keys = {p.get("key") for sec in secs for p in sec.get("points") or []}
+    rels = spec.get("relations") or []
+    good = [r for r in rels if r.get("from") in keys and r.get("to") in keys]
+    if len(good) != len(rels):
+        notes.append(f"关系 {len(rels)}→{len(good)}")
+        spec["relations"] = good
+    return (json.dumps(spec, ensure_ascii=False, indent=1), notes) if notes else (cj, [])
+
+
 def write(W, note, cj):
     open(f"{W}/note.md", "w", encoding="utf-8").write(note)
     open(f"{W}/canvas_spec.json", "w", encoding="utf-8").write(cj)
@@ -184,21 +216,41 @@ def finalize(W, dry):
     return p.returncode, p.stdout, p.stderr
 
 
+def _bigram_sim(a, b):
+    ga, gb = {a[i:i + 2] for i in range(len(a) - 1)}, {b[i:i + 2] for i in range(len(b) - 1)}
+    return len(ga & gb) / len(ga | gb) if ga and gb else float(a == b)
+
+
 def revise_ok(W, draft, edited):
-    """修订守卫：时间戳覆盖 ≥90%、知识点不减、问题总数下降；原稿过短时字数不能再减。"""
+    """修订守卫，两层：
+    1 硬保留（任一不满足就拒绝）：时间戳 ≥95%、双链 ≥90%、知识点标题（二元组相似度 ≥0.6 视为同一条）≥90%、
+      字幕里能找到的数字 ≥95%、正文 ≥ min(1500, 草稿×60%)；
+    2 改善：啰嗦超出量与薄弱时段/长空白数都不得变差；两者之和下降时，事实问题容差 +3
+      （补写会带来新词新数字）；两者不变时，事实问题必须减少。"""
     ia, a = lint(draft, W)
     ib, b = lint(edited, W)
-    ts_keep = len(set(b["timestamps"]) & set(a["timestamps"])) / max(1, len(a["timestamps"]))
-    core_a, core_b = a["over_n"] + a["under_n"], b["over_n"] + b["under_n"]
-    improved = (core_b < core_a or len(ib) < len(ia)
-                # 过短时一轮补不到下限也算进步：字数涨 ≥10% 且没变啰嗦
-                or (a["under_n"] and b["body_chars"] >= a["body_chars"] * 1.1 and b["over_n"] <= a["over_n"]))
-    ok = (ts_keep >= 0.9 and b["knowledge_points"] >= a["knowledge_points"] and improved
-          and b["ground_n"] <= a["ground_n"] + 3  # 补写会带来新数字，允许少量待核对项
-          and b["body_chars"] >= 1500 and (a["under_n"] == 0 or b["body_chars"] >= a["body_chars"]))
-    return ok, {"ts_keep": round(ts_keep, 2), "kp": [a["knowledge_points"], b["knowledge_points"]],
-                "chars": [a["body_chars"], b["body_chars"]], "issues": [len(ia), len(ib)],
-                "ground": [a["ground_n"], b["ground_n"]]}
+    keep = lambda old, new: len([x for x in old if x in new]) / max(1, len(old))
+    ts_keep = keep(a["timestamps"], set(b["timestamps"]))
+    link_keep = keep(links(draft), set(links(edited)))
+    ta, tb = kp_titles(draft), kp_titles(edited)
+    kp_keep = sum(1 for x in ta if any(_bigram_sim(x, y) >= 0.6 for y in tb)) / max(1, len(ta))
+    tr, _, _ = load_work(W)
+    ref = num_values(tr)
+    na = {v for v in num_values(body_of(draft)) if v >= 10 and v in ref}
+    num_keep = keep(na, num_values(body_of(edited)))
+    sa = a["over_score"] + a["under_score"] + a["ground_n"]
+    sb = b["over_score"] + b["under_score"] + b["ground_n"]
+    hard = (ts_keep >= 0.95 and link_keep >= 0.9 and kp_keep >= 0.9 and num_keep >= 0.95
+            and b["body_chars"] >= min(1500, a["body_chars"] * 0.6))  # 防整篇删光；精简删掉的通常 <40%
+    ca, cb = a["over_score"] + a["under_score"], b["over_score"] + b["under_score"]
+    no_worse = b["over_score"] <= a["over_score"] and b["under_score"] <= a["under_score"]
+    # 啰嗦/覆盖有改善时，事实问题容差 +3（补写会带来新词新数字）；否则事实问题必须减少
+    better = no_worse and ((cb < ca and b["ground_n"] <= a["ground_n"] + 3) or (cb == ca and b["ground_n"] < a["ground_n"]))
+    return hard and better, {"ts_keep": round(ts_keep, 2), "link_keep": round(link_keep, 2), "kp_keep": round(kp_keep, 2),
+                             "num_keep": round(num_keep, 2), "score": [round(sa, 2), round(sb, 2)],
+                             "kp": [a["knowledge_points"], b["knowledge_points"]],
+                             "chars": [a["body_chars"], b["body_chars"]], "issues": [len(ia), len(ib)],
+                             "ground": [a["ground_n"], b["ground_n"]]}
 
 
 def revise_prompt(issues, stats, note, cj):
@@ -207,12 +259,12 @@ def revise_prompt(issues, stats, note, cj):
     if stats["over_n"]:
         parts.append("- 啰嗦问题：只删重复判断、合并同类 callout、去掉多余的「（补充）」前缀；")
     if stats["under_n"]:
-        parts.append("- 遗漏问题：按下面附的原文补写漏掉时段的论点（每条带该时段字幕里出现过的时间戳），补的是视频内容，不是评论；")
+        parts.append("- 覆盖问题：按下面附的原文补写偏薄时段的论点（每条带该时段字幕里出现过的时间戳），补的是视频内容，不是评论；")
     if stats["ground_n"]:
         parts.append("- 事实问题：对照字幕改正写错的数字/人名；字幕里确实没有、来自你自己知识的内容，在该行注明「（补充）」或「待核实」；")
     parts.append("- 其他地方不动。\n\n【质检问题】\n" + "\n".join(f"- {i}" for i in issues))
     if stats["gaps"]:
-        parts.append("\n【漏掉时段的字幕原文】\n" + "\n".join(t[:1500] for _, _, t in stats["gaps"][:6]))
+        parts.append("\n【需要补写时段的字幕原文】\n" + "\n".join(t[:1500] for _, _, t in stats["gaps"][:6]))
     parts.append(f"\n{PROTO}\n\n【草稿 note.md】\n{note}\n\n【草稿 canvas_spec.json】\n{cj}")
     return "\n".join(parts)
 
@@ -301,6 +353,9 @@ def main():
                 st.done = (f"{'采纳' if ok else '未采纳'} · 问题 {g['issues'][0]}→{g['issues'][1]} · "
                            f"{g['chars'][0]}→{g['chars'][1]} 字")
         if n2 and c2:
+            c2, cfix = fix_canvas(c2)  # 修订常把新知识点塞进 Canvas，模块超过 6 个会让 finalize 失败
+            if cfix:
+                log["steps"].append({"fix_canvas": cfix, "stage": "revise"})
             write(W, n2, c2)
             snap("revise")
             rc2, _, _ = finalize(W, dry=True)
@@ -310,10 +365,26 @@ def main():
                 log["steps"].append({"revise": "accepted", "guard": g, "lint_after": i2, "stats_after": slim(s2)})
             else:
                 write(W, note, cj)
-                log["steps"].append({"revise": "rejected", "guard": g, "finalize_rc": rc2})
+                i2, s2 = lint(n2, W)  # 被拒的也记下质检结果，方便日后校准守卫
+                log["steps"].append({"revise": "rejected", "guard": g, "finalize_rc": rc2, "lint_after": i2,
+                                     "stats_after": slim(s2)})
 
     # finalize 修错循环（真正写入 vault）
+    keep = vault_names(ctx)
     for rnd in range(FIX_ROUNDS + 1):
+        # 双链过多是 hy4 的固有倾向（A/B 中约半数 >30，且常给每个知识点标题加链接），提示词压不住，
+        # 每次校验前确定性裁剪（修错轮会整篇重写，所以每轮都要做）
+        cj, cfix = fix_canvas(cj)
+        if cfix:
+            write(W, note, cj)
+            log["steps"].append({"fix_canvas": cfix, "round": rnd})
+            ui.line(f"  ✓ Canvas 整理  {'、'.join(cfix)}")
+        note2, dropped = trim_links(note, keep)
+        if dropped:
+            note = note2
+            write(W, note, cj)
+            log["steps"].append({"trim_links": len(dropped), "round": rnd})
+            ui.line(f"  ✓ 双链裁剪  去掉 {len(dropped)} 个多余链接")
         with ui.stage("校验写入" if rnd == 0 else f"校验写入（修错第 {rnd} 轮后）") as st:
             rc, so, err = finalize(W, dry=False)
             st.done = {0: "已写入 vault", 5: "重复，跳过"}.get(rc, "")

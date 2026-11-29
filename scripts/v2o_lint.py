@@ -18,10 +18,15 @@ LIMITS = {
     "CALLOUT_PER_SECTION": 1,  # 每个 ### 小节内 warning / example 各自上限
     "PHRASE_MAX": 3,         # 单个套话的出现次数上限
     "LINE_MAX": 110,         # 单条列表项字数上限（去掉时间戳后）
-    "MIN_PER_MIN": 80,       # 正文字数下限 = 视频分钟数 × 该值（按时长算，中英文字幕一视同仁）…
-    "MIN_FLOOR": 3000,       # … 但不低于这个数
-    "MIN_CAP": 10000,        # … 也不高于这个数（长视频不要求无限长）
+    "MIN_PER_MIN": 80,       # 正文参考字数 = 视频分钟数 × 该值（3000–10000）；只记录，不触发修订 …
+    "MIN_FLOOR": 3000,       # （实测：笔记长度基本不随时长增长，2 小时以上的视频永远到不了按时长算的下限）
+    "MIN_CAP": 10000,
     "WINDOWS": 8,            # 把视频切成多少个时段检查覆盖（每段至少 120 秒）
+    "WIN_TS": 2,             # 每个时段至少引用几个不同时间戳
+    "WIN_KP": 2,             # 每个时段至少几个知识点（以知识点行里的第一个时间戳归段）
+    "GAP_MIN": 600,          # 连续无引用的跨度上限（秒）= max(该值, 时长 / 10)
+    "LINKS_MAX": 30,         # 双链超过这个数就确定性裁剪 …
+    "LINKS_KEEP": 25,        # … 裁到这个数
 }
 for k in LIMITS:
     v = os.environ.get(f"V2O_LINT_{k}")
@@ -82,36 +87,79 @@ def load_work(W):
 
 
 def under(note, tr, lines, dur):
-    """过短检查：返回 (问题列表, 未覆盖时段 [(起, 止, 字幕原文)])。"""
+    """覆盖检查（逐时段）。返回 (问题列表, 补写材料 [(起, 止, 字幕原文)], 统计)。
+    - 每个时段：不同时间戳 ≥ WIN_TS、知识点 ≥ WIN_KP；
+    - 连续无引用的跨度 ≤ max(GAP_MIN, 时长/10)；
+    - 正文字数只记录（need_chars），不算问题。"""
     body = body_of(note)
-    issues = []
-    chars = len(re.sub(r"\s", "", body))
-    need = int(min(LIMITS["MIN_CAP"], max(LIMITS["MIN_FLOOR"], LIMITS["MIN_PER_MIN"] * dur / 60)))
-    gaps, wins = [], []
-    if dur and lines:
-        win = max(120, dur / LIMITS["WINDOWS"])
-        used = [to_sec(m[1]) for m in TS.finditer(body)]
-        t = 0
-        while t < dur:
-            a, b = t, min(dur, t + win)
-            txt = "".join(f"[{hms(x)}] {y}\n" for x, y in lines if a <= x < b)
-            hits = sum(1 for u in used if a <= u < b)
-            if txt.strip():
-                wins.append((hits, a, b, txt))
-                if not hits:
-                    gaps.append((a, b, txt))
-            t += win
-    uncovered = len(gaps)
-    if gaps:
-        issues.append("这些时段没有任何时间戳被引用，内容可能漏掉了：" +
-                      "、".join(f"{hms(a)}–{hms(b)}" for a, b, _ in gaps))
-    if chars < need:
-        issues.append(f"正文 {chars} 字，低于下限 {need} 字（按时长每分钟 {LIMITS['MIN_PER_MIN']} 字）：补全遗漏的论点、依据和例子，不要灌水或重复。")
-        if not gaps:  # 没有空白时段：把引用最稀疏的两段原文交给修订轮，让补写有具体材料
-            gaps = [(a, b, txt) for _, a, b, txt in sorted(wins)[:2]]
-            issues[-1] += "重点补写这两段（原文附后）：" + "、".join(
-                f"{hms(a)}–{hms(b)}" for a, b, _ in gaps)
-    return issues, gaps, uncovered, len(wins)
+    issues, st = [], {"thin": [], "big_gaps": [], "windows": 0,
+                      "need_chars": int(min(LIMITS["MIN_CAP"], max(LIMITS["MIN_FLOOR"], LIMITS["MIN_PER_MIN"] * dur / 60)))}
+    if not (dur and lines):
+        return issues, [], st
+    used = sorted({to_sec(m[1]) for m in TS.finditer(body)})
+    kp_ts = []
+    for ln in body.splitlines():
+        if re.match(r"^- \*\*", ln):
+            m = TS.search(ln)
+            if m:
+                kp_ts.append(to_sec(m[1]))
+    win = max(120, dur / LIMITS["WINDOWS"])
+    wins, t = [], 0
+    while t < dur:
+        a, b = t, min(dur, t + win)
+        txt = "".join(f"[{hms(x)}] {y}\n" for x, y in lines if a <= x < b)
+        if txt.strip():
+            nts = sum(1 for u in used if a <= u < b)
+            nkp = sum(1 for u in kp_ts if a <= u < b)
+            wins.append((nts, nkp, a, b, txt))
+        t += win
+    st["windows"] = len(wins)
+    thin = [w for w in wins if w[0] < LIMITS["WIN_TS"] or w[1] < LIMITS["WIN_KP"]]
+    st["thin"] = [(a, b) for _, _, a, b, _ in thin]
+    if thin:
+        issues.append("这些时段内容偏薄（不同时间戳 <%d 或知识点 <%d），补写该时段的论点：" % (LIMITS["WIN_TS"], LIMITS["WIN_KP"]) +
+                      "、".join(f"{hms(a)}–{hms(b)}（时间戳 {n}、知识点 {k}）" for n, k, a, b, _ in thin))
+    limit = max(LIMITS["GAP_MIN"], dur / 10)
+    pts = [0] + used + [dur]
+    st["big_gaps"] = [(x, y) for x, y in zip(pts, pts[1:]) if y - x > limit]
+    if st["big_gaps"]:
+        issues.append(f"这些区间超过 {int(limit // 60)} 分钟没有任何引用：" +
+                      "、".join(f"{hms(x)}–{hms(y)}" for x, y in st["big_gaps"]))
+    material = [(a, b, txt) for _, _, a, b, txt in sorted(thin, key=lambda w: (w[0] + w[1], w[2]))[:4]]
+    return issues, material, st
+
+
+def kp_titles(note):
+    return [re.sub(r"\[\[([^\]|]+)(?:\|[^\]]*)?\]\]", r"\1", m) for m in re.findall(r"^- \*\*(.+?)\*\*", body_of(note), re.M)]
+
+
+def links(note):
+    return list(dict.fromkeys(m.strip() for m in re.findall(r"\[\[([^\]|#]+)", body_of(note))))
+
+
+def trim_links(note, keep=()):
+    """双链超过 LINKS_MAX 时确定性裁剪到 LINKS_KEEP。优先级：「相关笔记」节和 keep（vault 已有笔记）
+    → 知识点标题里的链接（按出现顺序）→ 其余（按出现顺序）。超出的去掉 [[ ]]，只留文字。
+    返回 (新笔记, 被去掉的链接)。"""
+    names = links(note)
+    if len(names) <= LIMITS["LINKS_MAX"]:
+        return note, []
+    body = body_of(note)
+    head = note[:len(note) - len(body)]
+    rel = body.split("## 相关笔记", 1)
+    first = [n for n in names if n in set(keep)]
+    if len(rel) == 2:
+        first += [x.strip() for x in re.findall(r"\[\[([^\]|#]+)", rel[1])]
+    titles = [x.strip() for m in re.findall(r"^- \*\*(.+?)\*\*", body, re.M) for x in re.findall(r"\[\[([^\]|#]+)", m)]
+    kept = []
+    for n in list(dict.fromkeys(first + titles + names)):
+        if len(kept) >= LIMITS["LINKS_KEEP"]:
+            break
+        kept.append(n)
+    drop = [n for n in names if n not in kept]
+    for n in drop:
+        body = re.sub(r"\[\[" + re.escape(n) + r"(?:#[^\]|]*)?(?:\|([^\]]*))?\]\]", lambda m: m[1] or n, body)
+    return head + body, drop
 
 
 CN_DIG = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
@@ -216,6 +264,8 @@ def ground(note, tr, ctx=None):
                 g = run[i:i + 3]
                 if g in grams or not all(c in TRANSLIT for c in g):
                     continue
+                if i and run[i - 1:i + 2] in grams:  # 从已知词中间截出来的（克什米尔|密）不是人名
+                    continue
                 k = l.find(g)
                 if "待核实" in re.split(r"[。；;]", l[k:])[0]:  # 同一分句里已标待核实：作者已经自己标出来了
                     continue
@@ -272,14 +322,20 @@ def lint(note, W=None):
     stats["timestamps"] = sorted({m[1] for m in TS.finditer(body)})
     stats["knowledge_points"] = len(re.findall(r"^- \*\*", body, re.M))
     stats["over_n"] = len(issues)
-    stats["under_n"] = stats["ground_n"] = 0
+    # 严重度（修订守卫用）：超出量而不是条数
+    stats["over_score"] = round(max(0, supp - LIMITS["SUPP_MAX"]) / 5 + max(0, len(dups) - LIMITS["DUP_MAX"]) + len(over)
+                                + sum(n - LIMITS["PHRASE_MAX"] for n in phr.values()), 2)
+    stats["links"] = len(links(note))
+    stats["under_n"] = stats["ground_n"] = stats["under_score"] = 0
     stats["gaps"], stats["ground"] = [], []
     if W:
         tr, lines, dur = load_work(W)
-        u, gaps, unc, nwin = under(note, tr, lines, dur)
+        u, gaps, ust = under(note, tr, lines, dur)
         issues += u
         stats["under_n"], stats["gaps"] = len(u), gaps
-        stats["coverage"] = f"{nwin - unc}/{nwin}"
+        stats["under_score"] = len(ust["thin"]) + len(ust["big_gaps"])
+        stats["need_chars"] = ust["need_chars"]
+        stats["coverage"] = f"{ust['windows'] - len(ust['thin'])}/{ust['windows']}"
         try:
             ctx = json.load(open(os.path.join(W, "ctx.json"), encoding="utf-8"))
         except (OSError, ValueError):

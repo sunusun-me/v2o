@@ -78,6 +78,10 @@ class Ground(unittest.TestCase):
         tr = "[00:01] 古哈特定律\n[00:02] 古哈特说"
         self.assertEqual(toks("- 古德哈特定律（字幕作「故哈特/古哈特/哈古特」，待核实）：指标", tr), [])
 
+    def test_near_form_not_cut_from_known_word(self):  # 回放暴露：克什米尔|密 被截成「米尔密」
+        tr = "[00:01] 克什米尔出了很多学者\n[00:02] 克什米尔出土\n[00:03] 米尔斯说\n[00:04] 米尔斯又说"
+        self.assertEqual(toks("- 克什米尔密教的传承", tr), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

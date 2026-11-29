@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""修订守卫 revise_ok 与双链裁剪 trim_links 的对抗测试。运行: python3 tests/test_guard.py"""
+import json, os, re, shutil, sys, tempfile, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
+from v2o_lint import links, trim_links  # noqa: E402
+from v2o_llm import fix_canvas, revise_ok  # noqa: E402
+
+FX = os.path.join(HERE, "fixture")
+GOOD = open(f"{FX}/good_note.md").read()
+# 草稿 = 好笔记 + 啰嗦问题（「补充」超过上限 15）
+PAD = "\n".join(f"> - （补充）第 {i} 条重复的补充说明。" for i in range(20))
+DRAFT = GOOD.replace("> - 机器蜂实验的细节待核实。", "> - 机器蜂实验的细节待核实。\n" + PAD)
+
+
+class Guard(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.W = tempfile.mkdtemp(prefix="v2o-guard-")
+        for f in ("ctx.json", "transcript.md"):
+            shutil.copy(f"{FX}/{f}", cls.W)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.W, True)
+
+    def ok(self, edited):
+        return revise_ok(self.W, DRAFT, edited)
+
+    def test_legit_fix_accepted(self):
+        good, g = self.ok(GOOD)
+        self.assertTrue(good, g)
+
+    def test_fix_but_drop_knowledge_point_rejected(self):
+        edited = re.sub(r"^- \*\*\[\[机器蜂\]\]\*\*.*\n", "", GOOD, flags=re.M)
+        self.assertFalse(self.ok(edited)[0])
+
+    def test_fix_but_swap_knowledge_point_rejected(self):
+        edited = GOOD.replace("**[[摇摆舞]]**：花在远处，摇摆时长代表距离", "**[[蜂蜜营养]]**：蜂蜜含多种糖")
+        self.assertFalse(self.ok(edited)[0])
+
+    def test_fix_but_change_number_rejected(self):  # 字幕说「五十米」，改成「八十米」
+        self.assertFalse(self.ok(GOOD.replace("一般不到五十米", "一般不到八十米"))[0])
+
+    def test_fix_but_drop_timestamps_rejected(self):
+        self.assertFalse(self.ok(GOOD.replace(" [01:30]", "").replace(" [02:30]", ""))[0])
+
+    def test_no_fix_just_filler_rejected(self):
+        edited = DRAFT.replace("## 相关笔记", "补充一些泛泛而谈的内容。\n\n## 相关笔记")
+        self.assertFalse(self.ok(edited)[0])
+
+    def test_fix_but_drop_links_rejected(self):
+        edited = GOOD.replace("[[圆圈舞]]", "圆圈舞").replace("[[偏振光]]", "偏振光")
+        self.assertFalse(self.ok(edited)[0])
+
+    def test_coverage_fix_with_few_new_fact_flags_accepted(self):  # 回放暴露：补齐时段但带来 2 个新词被整体拒绝
+        # 夹具在 04:00–06:00 只有 1 个知识点（偏薄）；修订补一条，并带进一个字幕里没有的英文词
+        fixed = GOOD.replace("- **[[气味]]**", "- **[[花蜜质量]]**：Nectar 越好跳舞越多 [05:00]\n- **[[气味]]**")
+        good, g = revise_ok(self.W, GOOD, fixed)
+        self.assertTrue(good, g)
+
+
+class TrimLinks(unittest.TestCase):
+    def test_under_cap_untouched(self):
+        self.assertEqual(trim_links(GOOD), (GOOD, []))
+
+    def test_all_titles_linked_still_trimmed(self):  # 实跑暴露：hy4 给 45 个知识点标题都加了链接
+        many = "\n".join(f"- **[[概念{i}]]**：说明 [01:00]" for i in range(40))
+        note = GOOD.replace("## 相关笔记", many + "\n\n## 相关笔记")
+        new, dropped = trim_links(note, keep=["概念39"])
+        self.assertLessEqual(len(links(new)), 25)
+        self.assertIn("动物通信", links(new))   # 相关笔记优先
+        self.assertIn("概念39", links(new))     # vault 已有笔记优先
+        self.assertIn("- **概念38**：", new)     # 标题文字保留，只去掉链接
+
+    def test_over_cap_trimmed_keeping_titles_and_related(self):
+        extra = "\n".join(f"- 提到 [[杂项{i}]] 和 [[别名{i}|显示{i}]]" for i in range(20))
+        note = GOOD.replace("## 相关笔记", extra + "\n\n## 相关笔记")
+        new, dropped = trim_links(note)
+        self.assertGreater(len(links(note)), 30)
+        self.assertLessEqual(len(links(new)), 25)
+        for keep in ("圆圈舞", "摇摆舞", "卡尔·冯·弗里希", "动物通信"):  # 知识点标题与「相关笔记」
+            self.assertIn(keep, links(new))
+        self.assertIn("显示19", new)  # 去掉 [[ ]] 时保留显示文字
+        self.assertNotIn("[[别名19", new)
+        self.assertTrue(new.startswith("---\n"))
+
+
+class FixCanvas(unittest.TestCase):
+    def test_caps_points_and_drops_dangling_relations(self):
+        spec = {"sections": [{"key": "s1", "title": "大模块", "points": [{"key": f"p{i}", "text": "x"} for i in range(9)]},
+                             {"key": "s2", "title": "B", "points": [{"key": "q1", "text": "y"}, {"key": "q2", "text": "z"}]}],
+                "relations": [{"from": "p8", "to": "q1", "label": "导致"}, {"from": "p0", "to": "q2", "label": "支撑"}]}
+        new, notes = fix_canvas(json.dumps(spec))
+        d = json.loads(new)
+        self.assertEqual(len(d["sections"][0]["points"]), 6)
+        self.assertEqual(d["relations"], [{"from": "p0", "to": "q2", "label": "支撑"}])
+        self.assertTrue(notes)
+
+    def test_valid_untouched_and_bad_json_passthrough(self):
+        cj = open(f"{FX}/good_canvas.json").read()
+        self.assertEqual(fix_canvas(cj), (cj, []))
+        self.assertEqual(fix_canvas("{bad"), ("{bad", []))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
