@@ -4,7 +4,7 @@ import json, os, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
-from v2o_lint import ground  # noqa: E402
+from v2o_lint import cites, ground  # noqa: E402
 
 CTX = {"title": "Spanda Kārikā 精读", "channel": "snowsir", "description": ""}
 
@@ -81,6 +81,36 @@ class Ground(unittest.TestCase):
     def test_near_form_not_cut_from_known_word(self):  # 回放暴露：克什米尔|密 被截成「米尔密」
         tr = "[00:01] 克什米尔出了很多学者\n[00:02] 克什米尔出土\n[00:03] 米尔斯说\n[00:04] 米尔斯又说"
         self.assertEqual(toks("- 克什米尔密教的传承", tr), [])
+
+
+LINES = [(t, f"第{t}秒的内容") for t in range(0, 1200, 60)] + [(300, "成本 4000 美元"), (310, "用 Python 写")]
+LINES.sort()
+TR = "\n".join(f"[{t // 60:02d}:{t % 60:02d}] {x}" for t, x in LINES)
+
+
+def cite_flags(body):
+    c, st = cites("---\ntitle: x\n---\n" + body, TR, LINES)
+    return st
+
+
+class Cites(unittest.TestCase):  # 第二轮评审 #4：引用时间戳造假 / 错位
+    def test_exact_line_start_ok(self):
+        st = cite_flags("- **[[成本]]**：约 4000 美元，用 Python 实现 [05:00]\n")
+        self.assertEqual((st["cite_bad"], st["misplaced"]), (0, 0))
+
+    def test_shifted_timestamp_flagged(self):  # +37 秒：不是任何字幕行首
+        self.assertEqual(cite_flags("- **[[成本]]**：约 4000 美元 [05:37]\n")["cite_bad"], 1)
+
+    def test_small_offset_tolerated(self):  # 差 2 秒不影响跳转
+        self.assertEqual(cite_flags("- **[[成本]]**：约 4000 美元 [04:58]\n")["cite_bad"], 0)
+
+    def test_misplaced_anchor_flagged(self):  # 锚点在 05:00，却引了 15:00
+        st = cite_flags("- **[[成本]]**：约 4000 美元，用 Python 实现 [15:00]\n")
+        self.assertEqual(st["misplaced"], 1)
+
+    def test_evidence_a_few_minutes_later_ok(self):  # 引话题开始 02:00，依据在 05:00（后 3 分钟内）
+        st = cite_flags("- **[[成本]]**：话题开始 [02:00]\n  - 依据/例子：约 4000 美元，用 Python 实现\n")
+        self.assertEqual(st["misplaced"], 0)
 
 
 if __name__ == "__main__":

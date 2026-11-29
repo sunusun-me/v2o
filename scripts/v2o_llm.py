@@ -297,6 +297,8 @@ def revise_prompt(issues, stats, note, cj):
         parts.append("- 啰嗦问题：只删重复判断、合并同类 callout、去掉多余的「（补充）」前缀；")
     if stats["under_n"]:
         parts.append("- 覆盖问题：按下面附的原文补写偏薄时段的论点（每条带该时段字幕里出现过的时间戳），补的是视频内容，不是评论；")
+    if stats.get("cite_bad") or stats.get("misplaced"):
+        parts.append("- 时间戳问题：把列出的时间改成论点真正出现处的字幕行首时间（照抄字幕行首，不要估算）；")
     if stats["ground_n"]:
         parts.append("- 事实问题：对照字幕改正写错的数字/人名；字幕里确实没有、来自你自己知识的内容，在该行注明「（补充）」或「待核实」；")
     parts.append("- 其他地方不动。\n\n【质检问题】\n" + "\n".join(f"- {i}" for i in issues))

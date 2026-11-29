@@ -162,8 +162,12 @@ def ar_bili(bvid, subtitle=False):
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=180,
                            env=dict(os.environ, HOME=home, USERPROFILE=home))
         d = json.loads(r.stdout[r.stdout.index("{"):])
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return None
+    except subprocess.TimeoutExpired:
+        log("Agent Reach bili-cli 超时"); return None
+    except OSError as e:
+        log("Agent Reach bili-cli 无法运行:", e); return None
+    except ValueError:
+        log("Agent Reach bili-cli 输出不是 JSON（格式可能变了）:", (r.stdout or r.stderr)[:200]); return None
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -195,7 +199,11 @@ def ar_logged_in():
 def ar_bili_srt(bvid, work):
     """用 Agent Reach 取 B 站字幕（带时间轴），写成 srt；取不到返回 None。"""
     sub = (ar_bili(bvid, subtitle=True) or {}).get("subtitle") or {}
-    items = [i for i in sub.get("items") or [] if (i.get("content") or "").strip()]
+    raw = [i for i in sub.get("items") or [] if isinstance(i, dict)]
+    if raw and not all({"from", "to", "content"} <= set(i) for i in raw):  # 上游改了字段名：明确报错，不用默认值糊过去
+        log("Agent Reach 字幕格式变了（条目缺 from/to/content 字段：" + ",".join(sorted(raw[0])) + "），请升级或检查 bili-cli")
+        return None
+    items = [i for i in raw if (i.get("content") or "").strip()]
     if not items:
         log("Agent Reach 也没取到字幕" + ("" if ar_logged_in() or cookie_credential() else
                                      "（未登录或登录没完成：运行 agent-reach login bilibili，扫码后在手机上点「确认登录」）"))
@@ -207,9 +215,25 @@ def ar_bili_srt(bvid, work):
     path = f"{work}/sub.agent-reach.srt"
     with open(path, "w", encoding="utf-8") as f:
         for n, i in enumerate(items, 1):
-            f.write(f"{n}\n{t(i.get('from', 0))} --> {t(i.get('to', 0))}\n{i['content'].strip()}\n\n")
+            f.write(f"{n}\n{t(i['from'])} --> {t(i['to'])}\n{i['content'].strip()}\n\n")
     log(f"字幕来自 Agent Reach：{len(items)} 条")
     return path
+
+
+def sanity(lines, dur):
+    """字幕完整性闸门（对 yt-dlp / Agent Reach / ASR 三个来源都生效）。返回问题描述，没问题返回 None。
+    门槛来自 44 篇缓存字幕的实测：正常字幕最后一句都在时长的 94% 以后、约每分钟 1 个起点、没有倒序。"""
+    st = [int(t) for t, _ in lines]
+    if not st:
+        return "字幕为空"
+    if dur and max(st) < 0.8 * dur:
+        return f"字幕只到 {ts(max(st))}，视频长 {ts(dur)}（不足 80%），可能被截断"
+    if dur and len(set(st)) < max(3, dur / 300):
+        return f"只有 {len(set(st))} 个不同起点（{ts(dur)} 的视频至少应有 {int(max(3, dur / 300))} 个），时间轴可能丢失"
+    back = sum(1 for a, b in zip(st, st[1:]) if b < a)
+    if back > 0.05 * len(st):
+        return f"{back} 处时间倒序（共 {len(st)} 条），时间轴可能错乱"
+    return None
 
 
 def ts_link_base(url, extractor):
@@ -301,6 +325,9 @@ def main():
         if not srt:
             log("没有字幕，也没有安装 mlx_whisper（pip install mlx-whisper）"); sys.exit(3)
         lines = dedupe(parse_srt(srt))
+        bad = sanity(lines, int(meta.get("duration") or 0))
+        if bad:  # 不写 transcript.md，下次重跑会重新抓取，不会把残缺字幕留在缓存里
+            log("字幕不完整:", bad, f"（来源 {kind}，{srt}）"); sys.exit(3)
         open(f"{work}/transcript.md", "w", encoding="utf-8").write(
             build_transcript(lines, meta.get("chapters"), meta.get("duration")))
         sub_info = {"lang": lang, "kind": kind}

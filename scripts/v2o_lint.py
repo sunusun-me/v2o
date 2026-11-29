@@ -280,6 +280,55 @@ def ground(note, tr, ctx=None):
     return miss
 
 
+def cites(note, tr, lines):
+    """引用时间戳核对（确定性）。返回 (问题列表 [(标记, 说明)], 统计)。
+    4a 每个引用时间必须是字幕行首出现过的时间（±5 秒；实测 hy4 笔记 99% 的引用都是行首，造假或平移会落空）；
+    4b 知识点里的锚点（字幕里出现过的数字、≥3 字母的外文词）至少一半要落在所引时间前 2 分钟到后 6 分钟的字幕里。"""
+    starts = sorted({int(t) for t, _ in lines})
+    bad, misplaced, unverifiable, checked = [], [], 0, 0
+    if not starts:
+        return [], {"cite_bad": 0, "misplaced": 0, "unverifiable": 0}
+    body = body_of(note)
+    for m in TS.finditer(body):
+        sec = to_sec(m[1])
+        near = min(starts, key=lambda x: abs(x - sec))
+        if abs(near - sec) > 5:  # 差 1–2 秒（如 08:49 vs 08:51）不影响跳转，不报
+            bad.append((f"[{m[1]}]", f"字幕里没有这个起始时间，最近的是 [{hms(near)}]"))
+    ref_nums = num_values(tr)
+    ref_words = {w.lower() for w in re.findall(CAMEL, deaccent(tr))}
+    blocks, cur = [], None
+    for ln in body.splitlines():
+        if re.match(r"^- \*\*", ln):
+            cur = [ln]; blocks.append(cur)
+        elif cur is not None and ln.startswith("  "):
+            cur.append(ln)
+        else:
+            cur = None
+    for blk in blocks:
+        m = TS.search(blk[0]) or TS.search("\n".join(blk))
+        if not m:
+            continue
+        t = to_sec(m[1])
+        text = TS.sub("", "\n".join(blk))
+        text = re.sub(r"\]\([^)]*\)|https?://\S+", "", text)
+        anchors = [("n", v) for v in num_values(text) if v >= 10 and v in ref_nums]
+        anchors += [("w", w) for w in {w.lower() for w in re.findall(CAMEL, deaccent(text))}
+                    if len(w) >= 3 and w in ref_words and w not in COMMON]
+        if len(anchors) < 2:
+            unverifiable += 1
+            continue
+        checked += 1
+        # 知识点常引「话题开始」的时间，依据/例子在其后几分钟才出现：窗口取前 2 分钟到后 6 分钟
+        win = " ".join(y for x, y in lines if t - 120 <= x <= t + 360)
+        wn, ww = num_values(win), {w.lower() for w in re.findall(CAMEL, deaccent(win))}
+        hit = sum(1 for k, v in anchors if (v in wn if k == "n" else v in ww))
+        if hit * 2 < len(anchors):
+            title = re.sub(r"\[\[([^\]|]+)(?:\|[^\]]*)?\]\]", r"\1", re.findall(r"\*\*(.+?)\*\*", blk[0])[0])
+            misplaced.append((f"[{m[1]}]", f"知识点「{title[:20]}」的数字/外文词只有 {hit}/{len(anchors)} 个在该时间前 2 分钟到后 6 分钟内，时间戳可能错位"))
+    return bad + misplaced, {"cite_bad": len(bad), "misplaced": len(misplaced), "unverifiable": unverifiable,
+                             "anchored": checked}
+
+
 def lint(note, W=None):
     body = body_of(note)
     issues, stats = [], {}
@@ -340,10 +389,17 @@ def lint(note, W=None):
             ctx = json.load(open(os.path.join(W, "ctx.json"), encoding="utf-8"))
         except (OSError, ValueError):
             ctx = {}
-        g = ground(note, tr, ctx)
+        c, cst = cites(note, tr, lines)
+        stats.update(cst)
+        if c:
+            issues.append("引用时间戳有问题——只用字幕行首出现过的时间，并引用论点真正出现的位置：" +
+                          "；".join(f"{x} {why}" for x, why in c[:15]))
+        g = ground(note, tr, ctx) + c  # 时间戳问题并入事实类，参与修订与守卫
         if g:
-            issues.append("字幕里找不到这些数字/外文词/人名，且所在行没标「补充」或「待核实」——核对字幕改正，"
-                          "或在该行注明「待核实」/「（补充）」：" + "；".join(f"「{x}」（{ln}）" for x, ln in g[:15]))
+            gw = [(x, ln) for x, ln in g if (x, ln) not in c]
+            if gw:
+                issues.append("字幕里找不到这些数字/外文词/人名，且所在行没标「补充」或「待核实」——核对字幕改正，"
+                              "或在该行注明「待核实」/「（补充）」：" + "；".join(f"「{x}」（{ln}）" for x, ln in gw[:15]))
         stats["ground_n"], stats["ground"] = len(g), g
     return issues, stats
 

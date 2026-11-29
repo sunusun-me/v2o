@@ -112,7 +112,7 @@ process_one() {  # $1=url $2=focus $3=来源  → 成功时 echo 笔记名
   local rc=$?; W="${W##*$'\n'}"
   if [ $rc -ne 0 ] || [ ! -f "$W/$need" ]; then
     case "$kind:$rc" in
-      video:3) FAIL_WHY="无字幕(B 站可运行 agent-reach login bilibili 扫码后重试)";; video:4) FAIL_WHY="下载失败(可设 V2O_COOKIES_BROWSER；B 站可运行 agent-reach login bilibili)";;
+      video:3) FAIL_WHY="无字幕或字幕不完整(详情见 v2o log；B 站可运行 agent-reach login bilibili 扫码后重试)";; video:4) FAIL_WHY="下载失败(可设 V2O_COOKIES_BROWSER；B 站可运行 agent-reach login bilibili)";;
       repo:2) FAIL_WHY="不是有效的 GitHub 仓库链接";; repo:4) FAIL_WHY="克隆失败(私有仓库或网络问题)";;
       *) FAIL_WHY="抓取失败 rc=$rc";; esac
     say "✗ $FAIL_WHY"; echo "$FAIL_WHY" >"$V2O_CACHE/.why"; return 1
