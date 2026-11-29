@@ -19,7 +19,12 @@ def protocol(note, canvas):
             f"===CANVAS_JSON_BEGIN===\n{canvas}\n===CANVAS_JSON_END===\n")
 
 
-GOOD = protocol(open(f"{FX}/good_note.md").read(), open(f"{FX}/good_canvas.json").read())
+NOTE = open(f"{FX}/good_note.md").read()
+CANVAS = open(f"{FX}/good_canvas.json").read()
+GOOD = protocol(NOTE, CANVAS)
+PAD = "\n".join(f"> - （补充）第 {i} 条重复的补充说明。" for i in range(20))
+VERBOSE = protocol(NOTE.replace("> - 机器蜂实验的细节待核实。", "> - 机器蜂实验的细节待核实。\n" + PAD), CANVAS)
+DROPKP = protocol(NOTE.replace("- **[[机器蜂]]**：模仿舞蹈也能引导工蜂 [03:00]\n", ""), CANVAS)
 BAD = protocol(open(f"{FX}/good_note.md").read().replace("> [!abstract] 一句话总结\n", ""),  # 缺 abstract → finalize 失败
                open(f"{FX}/good_canvas.json").read())
 
@@ -49,6 +54,11 @@ class Gateway:
 
                 def ev(o):
                     self.wfile.write(f"data: {json.dumps(o, ensure_ascii=False)}\n\n".encode()); self.wfile.flush()
+                if kind == "partial":  # 有开头标记没有结束标记，然后正常结束
+                    ev({"choices": [{"delta": {"content": GOOD[:300]}}]})
+                    ev({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    return
                 if kind == "stall":  # 发一块后卡住不动：客户端应在读超时后放弃这次起草
                     ev({"choices": [{"delta": {"content": "===NOTE_MD_BEGIN===\n---"}}]})
                     time.sleep(6)
@@ -59,7 +69,7 @@ class Gateway:
                     ev({"choices": [{"delta": {}, "finish_reason": "length"}]})
                     ev({"choices": [], "usage": {"completion_tokens": 32000}})
                 else:
-                    text = GOOD if kind == "ok" else BAD
+                    text = {"ok": GOOD, "bad": BAD, "verbose": VERBOSE, "dropkp": DROPKP}[kind]
                     for i in range(0, len(text), 400):
                         ev({"choices": [{"delta": {"content": text[i:i + 400]}}]})
                     ev({"choices": [{"delta": {}, "finish_reason": "stop"}]})
@@ -80,7 +90,7 @@ def free_port():
 
 
 class Ladder(unittest.TestCase):
-    def run_v2o(self, port, key=True, extra_env=None, broken_ctx=False, no_rg=False):
+    def run_v2o(self, port, key=True, extra_env=None, broken_ctx=False, no_rg=False, prep=None):
         home = tempfile.mkdtemp(prefix="v2o-test-")
         self.addCleanup(shutil.rmtree, home, True)
         cache = f"{home}/cache/youtube-TESTVID0001"
@@ -100,6 +110,9 @@ class Ladder(unittest.TestCase):
         with open(f"{home}/bin/yt-dlp", "w") as f:
             f.write("#!/bin/sh\nexit 1\n")
         os.chmod(f"{home}/bin/claude", 0o755); os.chmod(f"{home}/bin/yt-dlp", 0o755)
+        self.home = home
+        if prep:
+            prep(home)
         conf = f"{home}/config.sh"
         with open(conf, "w") as f:
             f.write(f'export V2O_VAULT="{home}/vault"\nexport V2O_DEDUPE_DIR="{home}/vault"\n'
@@ -120,6 +133,12 @@ class Ladder(unittest.TestCase):
             with open(calls) as f:
                 claude = f.read().split()
         notes = [n for n in os.listdir(f"{home}/vault") if n.endswith(".md")]
+        self.vault_notes = {n: open(f"{home}/vault/{n}").read() for n in notes}
+        self.llm_log = {}
+        lp = f"{home}/cache/youtube-TESTVID0001/llm_log.json"
+        if os.path.exists(lp):
+            with open(lp) as f:
+                self.llm_log = json.load(f)
         return p, claude, notes
 
     def scenario(self, script, **kw):
@@ -243,6 +262,49 @@ class Ladder(unittest.TestCase):
             prompt = args[args.index("-p") + 1]
             self.assertIn("/_skill/", prompt)
             self.assertNotIn(os.path.join(SKILL, "references"), prompt)
+
+    # —— 第二轮评审 #7：补齐测试 ——
+    def test_revise_accepted_end_to_end(self):
+        gw, p, claude, notes = self.scenario(["verbose", "ok"], extra_env={"V2O_LLM_TRIM": "1"})
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        self.assertEqual(len(gw.requests), 2)  # 起草 + 修订
+        self.assertEqual(claude, [])
+        steps = [s for s in self.llm_log["steps"] if isinstance(s, dict) and "revise" in s]
+        self.assertEqual(steps[0]["revise"], "accepted")
+        self.assertNotIn("第 19 条重复", list(self.vault_notes.values())[0])
+
+    def test_revise_rejected_keeps_draft(self):
+        gw, p, claude, notes = self.scenario(["verbose", "dropkp"], extra_env={"V2O_LLM_TRIM": "1"})
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        self.assertEqual(claude, [])
+        steps = [s for s in self.llm_log["steps"] if isinstance(s, dict) and "revise" in s]
+        self.assertEqual(steps[0]["revise"], "rejected")
+        self.assertIn("[[机器蜂]]", list(self.vault_notes.values())[0])  # 用的是草稿，被删的知识点还在
+
+    def test_partial_output_retries(self):
+        gw, p, claude, notes = self.scenario(["partial", "ok"])
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        self.assertEqual(len(gw.requests), 2)
+        self.assertEqual(claude, [])
+
+    def test_duplicate_via_llm_path(self):
+        def seed(home):  # vault 里已有同标题笔记 → finalize 退出 5
+            os.makedirs(f"{home}/vault", exist_ok=True)
+            with open(f"{home}/vault/2026-11-01 蜜蜂舞蹈：把方向和距离编进动作的语言.md", "w") as f:
+                f.write("---\ntitle: \"蜜蜂舞蹈：把方向和距离编进动作的语言\"\n---\n旧笔记\n")
+        gw, p, claude, notes = self.scenario(["ok"], prep=seed)
+        self.assertEqual(claude, [])
+        self.assertIn("重复", p.stdout + p.stderr)
+        self.assertEqual(len(notes), 1)  # 没有另存新笔记
+
+    def test_stale_lock_is_reclaimed(self):
+        def stale(home):  # 上次被 kill -9 留下的锁：记录的进程已不存在
+            os.makedirs(f"{home}/cache/.lock", exist_ok=True)
+            with open(f"{home}/cache/.lock/pid", "w") as f:
+                f.write("999999\n")
+        gw, p, claude, notes = self.scenario(["ok"], prep=stale)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(notes), 1)
 
 
 if __name__ == "__main__":

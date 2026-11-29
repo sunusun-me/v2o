@@ -54,11 +54,20 @@ export V2O_CREATORS="${V2O_CREATORS:-$(dirname "$V2O_INBOX")/creators.md}"
 say()  { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" | tee -a "$LOG" >&2; }
 notify() { command -v osascript >/dev/null && osascript -e "display notification \"$2\" with title \"$1\"" 2>/dev/null || true; }
 
-lock() {
-  if ! mkdir "$V2O_CACHE/.lock" 2>/dev/null; then
-    say "另一个 v2o 正在运行（$V2O_CACHE/.lock）。若确认没有，删掉该目录再试。"; exit 9
+lock() {  # 锁目录里记 PID：被 kill -9 或断电后留下的锁，下次启动时发现进程已不在就自动回收
+  local L="$V2O_CACHE/.lock"
+  if ! mkdir "$L" 2>/dev/null; then
+    local old; old="$(cat "$L/pid" 2>/dev/null)"
+    if [ -n "$old" ] && ! kill -0 "$old" 2>/dev/null; then
+      say "回收残留的锁（记录的进程 ${old} 已不在）"; rm -rf "$L"; mkdir "$L" || exit 9
+    elif [ -z "$old" ] && [ -n "$(find "$L" -maxdepth 0 -mmin +360 2>/dev/null)" ]; then
+      say "回收 6 小时前留下、没有 PID 的旧锁"; rm -rf "$L"; mkdir "$L" || exit 9
+    else
+      say "另一个 v2o 正在运行（PID ${old:-未知}，锁 $L）。"; exit 9
+    fi
   fi
-  trap 'rmdir "$V2O_CACHE/.lock" 2>/dev/null' EXIT
+  echo $$ >"$L/pid"
+  trap 'rm -rf "$V2O_CACHE/.lock" 2>/dev/null' EXIT
 }
 
 PROMPT_TMPL='使用 video-to-obsidian skill 的「提炼」流程处理这个视频（skill 说明的只读副本在 __W__/_skill/SKILL.md）。
@@ -254,7 +263,8 @@ EOF
 
 show_log() {
   if [ "${1:-}" != "-f" ]; then tail -n 40 "$LOG"; return; fi
-  if [ ! -d "$V2O_CACHE/.lock" ]; then echo "（当前没有 v2o 在运行，显示最近日志）"; tail -n 40 "$LOG"; return; fi
+  if [ ! -d "$V2O_CACHE/.lock" ] || ! kill -0 "$(cat "$V2O_CACHE/.lock/pid" 2>/dev/null)" 2>/dev/null; then
+    echo "（当前没有 v2o 在运行，显示最近日志）"; tail -n 40 "$LOG"; return; fi
   local f; f="$(mktemp -u)"; mkfifo "$f"
   tail -n 5 -f "$LOG" >"$f" & local tp=$!
   trap 'kill $tp 2>/dev/null; rm -f "$f"' RETURN INT
@@ -263,7 +273,7 @@ show_log() {
     if [ -n "$done" ]; then IFS= read -r -t 3 l || break; else IFS= read -r l || break; fi
     printf '%s\n' "$l"
     case "$l" in *"==== v2o 完成"*) done=1;; esac
-    [ -z "$done" ] && [ ! -d "$V2O_CACHE/.lock" ] && done=1
+    [ -z "$done" ] && { [ ! -d "$V2O_CACHE/.lock" ] || ! kill -0 "$(cat "$V2O_CACHE/.lock/pid" 2>/dev/null)" 2>/dev/null; } && done=1
   done <"$f"
   kill $tp 2>/dev/null; rm -f "$f"
 }
