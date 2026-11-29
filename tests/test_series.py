@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""合集导入跳过受限视频（第六轮 #4）；收件箱积压提示（第六轮 #10）。不联网。"""
+"""合集导入对受限视频只提示、不自动跳过（第六轮 #4，见 tests/test_series_hint.py）；收件箱积压提示（第六轮 #10）。不联网。"""
 import json, os, subprocess, sys, tempfile, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -9,7 +9,7 @@ import v2o_series as S  # noqa: E402
 
 
 class Series(unittest.TestCase):
-    def test_gated_entries_skipped(self):
+    def test_gated_entries_kept_with_availability(self):  # list_series 不过滤：缺失 / 受限都保留，由用户决定
         data = {"_type": "playlist", "title": "T", "entries": [
             {"url": "https://www.youtube.com/watch?v=a", "availability": "public"},
             {"url": "https://www.youtube.com/watch?v=b", "availability": "subscriber_only"},
@@ -22,7 +22,9 @@ class Series(unittest.TestCase):
             title, urls = S.list_series("https://www.youtube.com/playlist?list=x")
         finally:
             S.subprocess.run = real
-        self.assertEqual(urls, ["https://www.youtube.com/watch?v=a", "https://www.youtube.com/watch?v=c"])
+        self.assertEqual([e["url"][-1] for e in urls], list("abcde"))  # 一个都不丢
+        self.assertEqual([e["url"][-1] for e in urls if e["availability"] in S.GATED], list("bde"))  # 受限的能被识别
+        self.assertEqual(urls[2]["availability"], None)  # 缺失不等于受限
 
 
 class InboxAge(unittest.TestCase):

@@ -10,7 +10,11 @@
 #                              第一次取前 10 条，之后只追加新视频；--limit N 改数量，--all 全部导入
 #   v2o -s                     检查博主名录（V2O_CREATORS）里的所有链接；链接写法见名录文件
 #   v2o status                 看收件箱待办 + 网关 + 最近一次运行日志
+#   v2o outcome [init]         结果信号：写入后的笔记你有没有改 / 删 / 挪 / 复习过；init 给已有笔记补基线
+#   v2o rate <笔记名> good|bad [备注]  想标的时候才标
 #   v2o retry ['<URL>']        清掉收件箱里的失败标记（不给链接就清全部），让它重新参与自动处理
+#   v2o skip --flagged|<链接>  把导入时提示「疑似会员专属」的待办（或指定链接）移到 v2o-skipped.md，不删除；
+#                              v2o -s 加 --skip-flagged 则导入时就不放进收件箱。字段缺失一律当作公开
 #   v2o log [-f]               看日志；-f 实时跟随，本轮跑完自动退出
 #   v2o stats [--days N]       运行统计：原因码、成功路径、各阶段耗时、初稿质量漂移（读 $V2O_CACHE/runs.jsonl）
 #   v2o canary [report|rebase] 固定 3 条缓存视频各重跑 hy4 2 次，和冻结基线比（发现模型被悄悄换掉）；
@@ -210,11 +214,14 @@ t=t[:k]+line+"\n"+t[k:] if k>=0 else t.rstrip("\n")+"\n"+line
 open(p,"w",encoding="utf-8").write(t)' "$V2O_INBOX" && echo "已加入收件箱：$V2O_INBOX" ;;
   inbox)  lock; say "== 收件箱 $V2O_INBOX =="
           python3 "$SKILL/scripts/v2o_inbox.py" list "$V2O_INBOX" | run_list inbox ;;
+  outcome) shift; python3 "$SKILL/scripts/v2o_outcome.py" "${1:-report}" "${@:2}" ;;
+  rate)   shift; python3 "$SKILL/scripts/v2o_outcome.py" rate "$@" ;;
   retry)  shift; python3 "$SKILL/scripts/v2o_inbox.py" retry "$V2O_INBOX" "$@" ;;
   status) echo "收件箱：$V2O_INBOX"; python3 "$SKILL/scripts/v2o_inbox.py" list "$V2O_INBOX" | cut -f1,3 | sed 's/^/  待办 /'
           python3 "$SKILL/scripts/v2o_inbox.py" age "$V2O_INBOX"
           schedule; python3 "$SKILL/scripts/v2o_gateway.py" status
           python3 "$SKILL/scripts/v2o_runs.py" last "$V2O_CACHE/runs.jsonl"; echo "--- 最近日志 ---"; tail -n 15 "$LOG" 2>/dev/null ;;
+  skip)   shift; python3 "$SKILL/scripts/v2o_inbox.py" skip "$V2O_INBOX" "$@" ;;
   log)    shift; show_log "${1:-}" ;;
   stats)  shift; python3 "$SKILL/scripts/v2o_runs.py" stats "$V2O_CACHE/runs.jsonl" "$@" ;;
   canary) shift; case "${1:-run}" in report|rebase) python3 "$SKILL/scripts/v2o_canary.py" "$@";; run) shift; python3 "$SKILL/scripts/v2o_canary.py" run "$@";; *) python3 "$SKILL/scripts/v2o_canary.py" run "$@";; esac ;;

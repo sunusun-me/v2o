@@ -14,6 +14,8 @@ v2o inbox                   # 处理收件箱里所有待办
 v2o -s '<合集链接>'          # 合集追加：只把新视频放进收件箱
 v2o status                  # 收件箱待办与积压、网关、数据政策、最近实跑、最近日志
 v2o retry ['<URL>']         # 清掉收件箱里的失败标记，让它重新参与自动处理
+v2o outcome [init]          # 结果信号：写入的笔记你有没有改 / 删 / 挪 / 复习过
+v2o rate <笔记名> good|bad  # 想标的时候才标
 v2o log [-f]                # 看日志
 v2o stats [--days N]        # 运行统计：原因码、成功路径、各阶段耗时、质量漂移
 v2o canary [report|rebase [--run]]  # 3 条固定视频各重跑 hy4 2 次，和冻结基线比，发现模型被悄悄换掉
@@ -56,6 +58,7 @@ python3 tests/test_gateway.py   # 网关存活判定、canary 离线时不跑
 python3 tests/test_card.py      # 发给网关的任务卡（笔记名、不外发本机路径）
 python3 tests/test_exit_codes.py  # 退出码与 references/exit_codes.tsv 一致（ast 扫描）
 python3 tests/test_series.py    # 合集导入跳过会员视频、收件箱积压提示
+python3 tests/test_outcome.py   # 结果信号：快照与现状比对、rate
 ```
 
 以上测试都不联网、不花额度。另有：

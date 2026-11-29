@@ -257,6 +257,21 @@ class Ladder(unittest.TestCase):
         self.assertIn("已清掉 1 条", r.stdout)
         self.assertNotIn("v2o失败", open(f"{self.home}/videos.md").read())
 
+    def test_inbox_permanent_needs_two_strikes(self):  # 连续两次才记满；中间夹别的原因不算（取自外部评审补丁）
+        d = tempfile.mkdtemp(prefix="v2o-test-"); self.addCleanup(shutil.rmtree, d, True)
+        f, url = f"{d}/videos.md", "https://youtu.be/x"
+        open(f, "w").write(f"# 收件箱\n\n- {url}\n\n## 已处理\n")
+
+        def fail(why):
+            subprocess.run([sys.executable, f"{SKILL}/scripts/v2o_inbox.py", "fail", f, url, why], check=True)
+            return open(f).read()
+        self.assertIn("v2o失败×1", fail("永久失败：会员专属"))
+        self.assertIn("v2o失败×3", fail("永久失败：会员专属"))
+        open(f, "w").write(f"# 收件箱\n\n- {url}\n\n## 已处理\n")
+        fail("永久失败：会员专属")
+        self.assertIn("v2o失败×2", fail("网络错误"))
+        self.assertIn("v2o失败×3", fail("永久失败：会员专属"))  # 普通计数到 3，不是两连判
+
     def test_gateway_down_claude_mode_still_fetches(self):  # V2O_GATEWAY_DOWN=claude：不做预检，照旧回退
         p, claude, notes = self.run_v2o(free_port(), extra_env={"V2O_GATEWAY_DOWN": "claude"})
         self.assertIn("fetch", [x["stage"] for x in self.runs()[0]["stages"]])

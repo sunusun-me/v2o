@@ -201,6 +201,11 @@ class FailClassify(unittest.TestCase):  # 第五轮评审 #2：失败归类与�
             self.assertEqual(F.classify(err.replace("\\n", "\n"))[0], want, f"{src}: {err}"); n += 1
         self.assertGreaterEqual(n, 5)
 
+    def test_private_not_permanent(self):  # 取自外部评审补丁
+        import v2o_run
+        self.assertNotIn("private", v2o_run.PERMANENT_FAIL)
+        self.assertIn("private", v2o_run.FAIL_HINT)
+
     def test_warning_lines_do_not_decide(self):  # WARNING 里出现 members-only 也不影响，按 ERROR 行判
         self.assertEqual(F.classify("WARNING: members-only\nERROR: HTTP Error 429")[0], "rate_limit")
         self.assertEqual(F.classify("WARNING: only a warning, Join this channel")[0], "age_or_member")  # 没有 ERROR 行才看全部

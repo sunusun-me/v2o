@@ -85,12 +85,14 @@ transcript 很长时按 `## [..]` 分块用 offset/limit 分段读，**不要只
 **网关预检**：视频链接在查重之后、抓取之前先查一次网关（`scripts/v2o_gateway.py`，GET `/api/status`，5 秒超时）：返回 new-api 的形态（`success` 为真、`data.system_name` 存在）才算在线；连不上，或端口上是别的服务，都记 `gateway_down` 暂停整批，不抓字幕，提示「在 Terminal.app 里运行 `v2o gateway start`」。鉴权、模型名、5xx、限流仍按上表分流。`v2o gateway stop` 只停由 start 拉起的 detached-run 任务（发 Ctrl-C 正常退出），别处起的不碰。**外发数据**：任务卡不含 ctx 的本机路径 `work`；`V2O_LLM_DATA_POLICY` 没记录时也不发 `focus`（hy4 上游是 new-api 渠道 hermes.nous.portal → inference-api.nousresearch.com，数据政策未核对）。`v2o canary` 开跑前同样预检，离线时退出 6，不跑评测、不写历史。`v2o status` 显示网关状态。`V2O_GATEWAY_DOWN=claude` 时跳过预检。
 `v2o gateway start` 用 `~/.agents/bin/detached-run` 在独立 tmux 会话里以 `PORT=<V2O_LLM_BASE 的端口> ./new-api` 拉起网关（目录 `V2O_GATEWAY_DIR`，默认 `~/Documents/Project/new-api`；任务名 `V2O_GATEWAY_JOB`，默认 new-api），最多等 30 秒确认上线。要比 Claude 会话活得久，请在 Terminal.app 里运行；运行期间 detached-run 用 `caffeinate -is` 阻止系统休眠。不用 launchd：launchd 作业没有「文稿」目录权限。
 
+**结果信号**：视频笔记写入成功后自动记快照（`$V2O_CACHE/outcome/`、`outcome.jsonl`）。`v2o outcome` 比对 vault 现状：没动 / 小改 / 大改（行级改动 >30%）/ 挪了 / 改名（按 frontmatter `source` 找回）/ 删了 / status 变了；`v2o rate <笔记名> good|bad [备注]` 想标才标；`v2o outcome init` 给已有笔记补基线。
+
 **记录与观测**：每版草稿存进 `$W/drafts/`，过程记在 `$W/llm_log.json`，`result.json` 的 `engine` 字段标明实际引擎。每条链接的终态追加一行到 `$V2O_CACHE/runs.jsonl`（原因码、成功路径、各阶段耗时、初稿指标、修订守卫数值；`V2O_RUNS=0` 关闭），`v2o stats [--days N]` 汇总；质量漂移按时长分桶（<30 / 30–90 / ≥90 分钟）比较每分钟知识点、每个知识点的字数、每小时事实问题，每桶满 20 条实跑才比较。`v2o canary` 用 3 条固定缓存视频（`V2O_CANARY_IDS`）各重跑 hy4 2 次（`V2O_CANARY_RUNS`），和**冻结基线**比较：基线是最近一次 rebase 之后每条视频最早的 10 次成功，每条满 8 次才判定；主指标是知识点：本批 log(值 / 基线中位数) 的均值低于 −t(df)·SE 才告警（单侧 5%，df = 基线次数 − 视频数），字数只展示；σ 超过 0.25 时提示功效不足、建议加跑。退出码非 0、模型名变了也告警。有意改了模型 / 提示词 / 质检规则后运行 `v2o canary rebase --run [原因]`：重设并立刻跑满 8 轮建新基线；建基线期间若本批降到旧基线的 60% 以下仍告警；新基线建好后报告新旧基线之比，低于 75% 提醒确认（防止 rebase 接受了退化的模型）。历史在 `$V2O_CACHE/canary.jsonl`，网关不可用时不跑。`v2o status` 还显示数据政策、网关、最近一次实跑 / 成功、收件箱积压（条目没有日期，用收件箱文件的修改时间近似）。终端里逐阶段显示进度，`~/.local/share/v2o/venv` 装了 rich 就原地刷新；定时任务只写日志。
 
 **常用开关**：`V2O_LLM_PROMPT` slim（默认）/ full；`V2O_LLM_REASONING` none（默认，A/B 实测快 3.4 倍、0 失控）/ retry / high；`V2O_LLM_MAX_TOKENS`（32000）、`V2O_LLM_READ_TIMEOUT`（120 秒）、`V2O_LLM_TOTAL_TIMEOUT`（900 秒）、`V2O_LLM_CTX`（模型上下文 token 数，默认 520000：实测 hy4 接受 52.4 万 token 输入；设 0 关闭预估）。
 
 **改动后怎么验证**：
-- `python3 tests/test_ladder.py`（假网关 + 假 claude 跑真 `bin/v2o`，需能绑定本地端口）、`test_lint.py`、`test_guard.py`、`test_fetch.py`、`test_runs.py`、`test_run.py`、`test_canary.py`、`test_gateway.py`、`test_card.py`、`test_exit_codes.py`、`test_series.py`，都不联网、不花额度。
+- `python3 tests/test_ladder.py`（假网关 + 假 claude 跑真 `bin/v2o`，需能绑定本地端口）、`test_lint.py`、`test_guard.py`、`test_fetch.py`、`test_runs.py`、`test_run.py`、`test_canary.py`、`test_gateway.py`、`test_card.py`、`test_exit_codes.py`、`test_series.py`、`test_outcome.py`，都不联网、不花额度。
 - 改提示词或阈值：`scripts/v2o_bench.py <输出目录> <缓存id>…` 用缓存字幕回归对比（只调 hy4，写临时 vault）。
 - 改质检规则：`V2O_VAULT=… python3 scripts/v2o_calib.py [hy4 笔记目录…]` 用 vault 里的 Claude 笔记做交换对照、时间切分留出、分层通过率和浅化削弱。
 

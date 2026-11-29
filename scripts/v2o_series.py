@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """合集追加：列出合集清单，只把新视频放进收件箱，不下载也不调模型
 
-用法: v2o_series.py <inbox> <查重目录> [合集链接] [--limit N] [--all]
+用法: v2o_series.py <inbox> <查重目录> [合集链接] [--limit N] [--all] [--skip-flagged]
   不写链接       检查博主名录里的所有链接
   写链接         检查这个链接，成功后自动加入名录
   --limit N      第一次导入时只取清单前 N 条（默认 10），其余记为已见；0 表示只建基线
   --all          把清单里还没有笔记的视频全部加入收件箱
+  会员提示       availability 明确是会员专属 / 需登录 / 私享的条目：默认照常加入收件箱，只在那一行加
+                 「<!-- v2o提示:subscriber_only -->」并在结尾汇总提示；字段缺失一律当作公开（它不可靠，B 站也没有）
+  --skip-flagged 这些条目改为不进收件箱，记进 V2O_SKIPPED（默认与收件箱同目录的 v2o-skipped.md），可手动加回
 名录: V2O_CREATORS 指向的 Markdown，每行一个链接，如「- AI 工具 · wow · <链接>」；# 开头的行不生效
 状态: ~/.config/v2o/series.json（V2O_SERIES_STATE 可改）记录每个合集见过的视频
 退出码: 0 全部成功 / 2 参数错误 / 4 有合集读取失败（该合集的状态不变）
@@ -32,7 +35,8 @@ GATED = {"subscriber_only", "premium_only", "needs_auth", "private"}  # yt-dlp a
 
 
 def list_series(url):
-    """返回 (合集标题, [视频链接])，顺序与清单一致；失败时抛 RuntimeError。"""
+    """返回 (合集标题, [条目])，条目 = {"url", "title", "availability"}，顺序与清单一致；失败时抛 RuntimeError。
+    不在这里过滤：availability 只是提示，缺失不等于公开，要不要跳过由用户决定（见 update_one / v2o skip）。"""
     cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", url] + cookie_args()
     space = "space.bilibili.com/" in url and "/lists/" not in url and "detail" not in url
     if space:  # 翻页越多越容易触发 412；新视频都在第一页
@@ -50,12 +54,9 @@ def list_series(url):
     data = json.loads(r.stdout)
     if data.get("_type") != "playlist":
         raise RuntimeError("这是单个视频，不是合集，请用 v2o add")
-    ents = [e for e in data.get("entries") or [] if e]
-    gated = [e for e in ents if e.get("availability") in GATED]  # 第六轮 #4：会员 / 付费 / 需登录 / 私享，导入时就跳过
-    if gated:
-        print(f"跳过 {len(gated)} 条受限视频（{', '.join(sorted({e['availability'] for e in gated}))}）：{url}", file=sys.stderr)
-    urls = [e.get("webpage_url") or e.get("url") for e in ents if e not in gated]
-    return data.get("title") or url, [u for u in urls if u]
+    entries = [{"url": e.get("webpage_url") or e.get("url"), "title": e.get("title") or "",
+                "availability": e.get("availability")} for e in data.get("entries") or [] if e]
+    return data.get("title") or url, [e for e in entries if e["url"]]
 
 
 def read_roster():
@@ -88,16 +89,19 @@ def known_sources(root):
     return out
 
 
-def add_to_inbox(path, urls):
+def add_to_inbox(path, entries):
     lines = inbox_lib.read(path)
     heads = [l.strip() for l in lines]
     at = heads.index(inbox_lib.DONE_H) if inbox_lib.DONE_H in heads else len(lines)
-    lines[at:at] = [f"- {u} {MARK}" for u in urls] + [""]
+    lines[at:at] = [f"- {e['url']} {MARK}" + (f" <!-- v2o提示:{e['availability']} -->" if e["availability"] in GATED else "")
+                    for e in entries] + [""]
     inbox_lib.write(path, lines)
 
 
 def update_one(url, state, a, sources):
-    title, urls = list_series(url)
+    title, entries = list_series(url)
+    urls = [e["url"] for e in entries]
+    by_url = {e["url"]: e for e in entries}
     first = url not in state
     seen = set(state.get(url, {}).get("seen", []))
     keys = [norm_url(u) for u in urls]
@@ -120,13 +124,24 @@ def update_one(url, state, a, sources):
             in_inbox += 1
         else:
             queued.add(k)
-            new.append(u)
+            new.append(by_url[u])
+    flagged = [e for e in new if e["availability"] in GATED]
+    if a.skip_flagged and flagged:  # 只排除 availability 明确受限的；记进排除文件而不是丢掉
+        inbox_lib.park(a.inbox, [(e["url"], e["availability"], e["title"]) for e in flagged])
+        new = [e for e in new if e not in flagged]
     if new:
         add_to_inbox(a.inbox, new)
     state[url] = {"title": title, "seen": sorted(seen | set(keys)), "updated": date.today().isoformat()}
     held = len(urls) - len(picked) if first and not a.all else 0
     print(f"{title}：清单 {len(urls)} 条，新增 {len(new)}，已有笔记 {has_note}，已在收件箱 {in_inbox}"
           + (f"，首次导入未加入 {held} 条（要全部导入加 --all）" if held else ""))
+    if flagged:
+        names = "；".join(f"{e['title'][:40] or e['url']}（{e['availability']}）" for e in flagged[:5]) + ("…" if len(flagged) > 5 else "")
+        if a.skip_flagged:
+            print(f"  已排除 {len(flagged)} 条疑似会员专属 → {inbox_lib.skipped_path(a.inbox)}：{names}")
+        else:
+            print(f"  ⚠️ 其中 {len(flagged)} 条疑似会员专属，已照常加入收件箱，处理时大概率失败：{names}\n"
+                  f"     不想处理：v2o skip --flagged（或 v2o skip <链接>）；以后导入时直接排除：加 --skip-flagged")
     return len(new)
 
 
@@ -137,6 +152,7 @@ def main():
     ap.add_argument("url", nargs="?")
     ap.add_argument("--limit", type=int, default=10)
     ap.add_argument("--all", action="store_true")
+    ap.add_argument("--skip-flagged", action="store_true")
     a = ap.parse_args()
     if a.limit < 0:
         print("--limit 不能为负数", file=sys.stderr); sys.exit(2)

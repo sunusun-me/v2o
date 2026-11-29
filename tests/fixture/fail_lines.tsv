@@ -4,3 +4,4 @@ review	extractor_broken	WARNING: [youtube] x: Premium tier unavailable\nERROR: [
 review	private	ERROR: [youtube] x: Private video. Sign in if you've been granted access to this video
 review	network	ERROR: 这个视频仅在部分地区可见 网络超时 timed out
 review	extractor_broken	WARNING: [youtube] members-only badge missing\nERROR: [youtube] x: Requested format is not available
+review	rate_limit	WARNING: 付费内容提示\nERROR: HTTP Error 429: Too Many Requests

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import v2o_runs as runs  # noqa: E402
 import v2o_gateway as gateway  # noqa: E402
+import v2o_outcome as outcome  # noqa: E402
 
 E = os.environ
 SKILL = E.get("SKILL") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -289,6 +290,8 @@ def main():
         runs.record(f"{CACHE}/runs.jsonl", W=TRACE["W"], url=url, kind=TRACE["kind"], status=r.status, code=r.code,
                     path=r.path or None, stages=TRACE["stages"], secs=round(time.time() - t0, 1), source="live",
                     **TRACE.get("fetch_fail", {}))
+    if r.status == "ok" and TRACE["kind"] == "video" and TRACE["W"] and E.get("V2O_RUNS", "1") != "0":
+        outcome.snap(TRACE["W"])  # 结果信号：留写入时的快照，之后看你有没有改 / 删 / 复习
     if r.why:
         open(f"{CACHE}/.why", "w", encoding="utf-8").write(r.why + "\n")
     if r.name:

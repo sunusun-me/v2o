@@ -3,6 +3,7 @@
 > 请先读本文，再按需看源码（`bin/`、`scripts/`、`references/`、`tests/`）。
 > 前六轮评审共约 59 条建议，都已逐条核实、实测，然后落地或有依据地暂缓。过程与证据见 [docs/ROADMAP.md](ROADMAP.md)，开头有总览，文末是第六轮。
 > 这一轮想要的是**前六轮没覆盖到的**、具体可执行的建议：改哪个文件的哪段逻辑、为什么、怎么验证。第 4 节里已经处理过的事请不要重复；如果认为某条「暂缓」或「不做」的判断错了，请给出反驳的数据或推理。
+> **评审原则（2026-11-29 起）**：只在真实运行记录里实际观察到的问题才加检查；请优先提「怎么让真实使用量和结果信号涨起来」的建议，少提新的质检规则。
 > 第六轮改动的代码在第 2 节标 ★，请优先审这些改动有没有引入问题，再回答第 5 节的问题。
 
 ## 1. 这是什么
@@ -28,7 +29,8 @@
 起草   v2o_llm.py：任务卡 = prompt-llm.md + 输出协议 + 同频道笔记名 + ctx + 字幕；ctx 不含本机路径 work；
          ★ V2O_LLM_DATA_POLICY 没记录时不发 focus（hy4 上游：new-api 渠道 → inference-api.nousresearch.com）
 质检 / 修订 / 整理 / 写入 / 兜底：同第五轮（见 SKILL.md）
-观测   runs.jsonl + v2o stats；v2o status（★ 数据政策、网关、最近实跑 / 成功、★ 收件箱积压：按文件修改时间近似）
+观测   ★ v2o outcome：写入时快照，之后看你有没有改 / 删 / 挪 / 复习；v2o rate good|bad
+       runs.jsonl + v2o stats；v2o status（★ 数据政策、网关、最近实跑 / 成功、★ 收件箱积压：按文件修改时间近似）
        v2o canary：3 条固定视频各跑 2 次，冻结基线（rebase 后每条最早 10 次成功）
          ★ 基线满 8 次才判；主指标知识点：m < −t(df)·SE（单侧 5%），字数只展示；σ>0.25 提示加跑
          ★ rebase --run 立刻跑满 8 轮；建基线期间相对旧基线 <60% 告警；新基线 / 旧基线 <75% 提醒确认
@@ -55,7 +57,7 @@
 | ★ 退出码新扫描 | 抓出一个真实漏登记：`v2o_series.py` 的 `sys.exit(4 if failed else 0)` |
 | 端到端 | 22 分–3.5 小时的中英文视频，经真实网关每条 35–85 秒 |
 
-测试 149 个，全部通过（2026-11-29 实跑）：`test_ladder.py` 33、`test_lint.py` 33、`test_guard.py` 13、`test_fetch.py` 27、`test_runs.py` 8、`test_run.py` 3、`test_canary.py` 15、`test_gateway.py` 8、`test_card.py` 3、`test_exit_codes.py` 3、`test_series.py` 3。
+测试 159 个，全部通过（2026-11-29 实跑）：`test_ladder.py` 34、`test_lint.py` 33、`test_guard.py` 13、`test_fetch.py` 28、`test_runs.py` 8、`test_run.py` 3、`test_canary.py` 15、`test_gateway.py` 8、`test_card.py` 3、`test_exit_codes.py` 3、`test_series.py` 3、`test_outcome.py` 8。
 
 ## 4. 前六轮建议的处理（不必再提）
 
@@ -89,7 +91,8 @@
 4. **上游数据政策**：hy4 经 Nous portal（inference-api.nousresearch.com）。用户核对政策时应该看哪几项？政策允许训练时，除了 focus，还有什么值得剔除？
 5. **深度指标实验**（按第六轮 #6 的设计）：自然负样本只有修订被拒的 27 稿和 kp_shallow 告警稿，量够吗？30 篇人工标注怎么抽样才不偏？
 6. **`kind` 必填字段**（第六轮 #7）：改提示词会影响全部输出，A/B 怎么设计最省（只看 kind 与声明一致率，还是连质量一起比）？
-7. **其他盲点**：任何前六轮没提、你认为影响最大的问题。
+7. **结果信号怎么用**：`v2o outcome` 现在跟踪 42 篇。改动比例、删除、status 变化，哪些能当「质量差」的自然负样本、哪些只是整理习惯？攒到多少才足以回头校准质检门槛？
+8. **其他盲点**：任何前六轮没提、你认为影响最大的问题。
 
 ## 6. 目录
 
