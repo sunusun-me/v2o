@@ -46,8 +46,8 @@ class Canary(unittest.TestCase):
         r, = C.rows_from_bench(d, "live", "B1")
         self.assertEqual((r["kp"], r["chars"], r["model"], r["lint_sha"], r["batch"]), (22, 6200, "m-b", "abc", "B1"))
 
-    def test_needs_baseline_before_judging(self):
-        out = C.report(base(3))
+    def test_needs_baseline_before_judging(self):  # 第六轮 #2：基线满 8 次才判定
+        out = C.report(base(7))
         self.assertIn("基线还在建", out)
         self.assertIn("无告警", out)
 
@@ -86,6 +86,29 @@ class Canary(unittest.TestCase):
     def test_failure_flagged(self):
         b = batch(1.0); b[-1] = dict(b[-1], rc=2)
         self.assertIn("退出码 2", C.report(base() + b))
+
+    def test_blind_period_uses_old_baseline_loosely(self):  # 第六轮 #3
+        h = base() + [{"rebase": "2026-11-29T10:00:00", "why": "x"}]
+        self.assertIn("大幅退化", C.report(h + batch(0.5, name="b1")))
+        out = C.report(h + batch(0.8, name="b1"))
+        self.assertIn("盲区宽松判定", out); self.assertNotIn("⚠️", out)
+
+    def test_new_baseline_compared_with_old(self):  # 第六轮 #3：防止 rebase 一键接受退化模型
+        h = base() + [{"rebase": "2026-11-29T10:00:00", "why": "x"}]
+        worse = [dict(r, kp=round(r["kp"] * 0.6), chars=round(r["chars"] * 0.6), batch="n" + r["batch"])
+                 for r in base(rng=random.Random(5))]
+        self.assertIn("新基线知识点只有旧基线的", C.report(h + worse + batch(0.6, name="after")))
+        same = [dict(r, batch="n" + r["batch"]) for r in base(rng=random.Random(5))]
+        out = C.report(h + same + batch(1.0, name="after"))
+        self.assertIn("新基线 / 旧基线", out); self.assertNotIn("⚠️", out)
+
+    def test_double_rebase_finds_last_full_baseline(self):
+        h = base() + [{"rebase": "a"}] + [{"rebase": "b"}]
+        self.assertIn("大幅退化", C.report(h + batch(0.5, name="b1")))
+
+    def test_large_sigma_warns_low_power(self):
+        out = C.report(base(sigma=0.4, rng=random.Random(3)) + batch(1.0, sigma=0.4))
+        self.assertIn("功效不足", out)
 
     def test_false_alarm_and_power_by_simulation(self):  # σ=0.14（11-29 实测），3 条 × 2 次
         fa = sum("⚠️" in C.report(base(rng=random.Random(i)) + batch(1.0, rng=random.Random(1000 + i)))

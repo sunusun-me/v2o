@@ -466,4 +466,4 @@ if __name__ == "__main__":
     else:
         for i in issues:
             print("-", i)
-    sys.exit(1 if issues else 0)
+    sys.exit(1 if issues else 0)  # exit: 0,1

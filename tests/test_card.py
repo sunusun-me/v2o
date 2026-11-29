@@ -24,6 +24,18 @@ class Card(unittest.TestCase):
         self.assertEqual(sorted(L.vault_names(ctx)), ["2026-10-05 斯坦福 CS329A 第 4 讲：Agent 如何变强", "无空格笔记"])
         self.assertIn("- 2026-10-05 斯坦福 CS329A 第 4 讲：Agent 如何变强", L.vault_hits(ctx))
 
+    def test_focus_only_sent_with_policy(self):  # 第六轮 #5
+        ctx = {"title": "t", "focus": "我私人的关注点"}
+        old = os.environ.pop("V2O_LLM_DATA_POLICY", None)
+        try:
+            self.assertNotIn("focus", L.card_ctx(ctx))
+            os.environ["V2O_LLM_DATA_POLICY"] = "nous portal, checked 2026-11-29"
+            self.assertEqual(L.card_ctx(ctx)["focus"], "我私人的关注点")
+        finally:
+            os.environ.pop("V2O_LLM_DATA_POLICY", None)
+            if old is not None:
+                os.environ["V2O_LLM_DATA_POLICY"] = old
+
     def test_local_path_not_sent(self):
         ctx = {"title": "t", "channel": "c", "work": "/Users/someone/.cache/v2o/x"}
         self.assertNotIn("work", L.card_ctx(ctx))

@@ -225,7 +225,10 @@ CTX_PRIVATE = ("work",)  # 本机路径（含用户名），模型用不到，�
 
 
 def card_ctx(ctx):
-    return {k: v for k, v in ctx.items() if k not in CTX_PRIVATE}
+    """发给网关的 ctx：去掉本机路径；上游数据政策没记录（V2O_LLM_DATA_POLICY 为空）时也不发 focus——
+    它是用户自己写的意图，可能带私人信息（第六轮 #5）。"""
+    drop = set(CTX_PRIVATE) | (set() if os.environ.get("V2O_LLM_DATA_POLICY") else {"focus"})
+    return {k: v for k, v in ctx.items() if k not in drop}
 
 
 def build_card(W, ctx):

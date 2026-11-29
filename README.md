@@ -12,12 +12,13 @@ v2o '<URL>' ['<URL>' …]     # 立即处理（zsh 里链接要加单引号）
 v2o add '<URL>' [关注点]    # 放进收件箱
 v2o inbox                   # 处理收件箱里所有待办
 v2o -s '<合集链接>'          # 合集追加：只把新视频放进收件箱
-v2o status                  # 收件箱待办 + 最近一次运行日志
+v2o status                  # 收件箱待办与积压、网关、数据政策、最近实跑、最近日志
+v2o retry ['<URL>']         # 清掉收件箱里的失败标记，让它重新参与自动处理
 v2o log [-f]                # 看日志
 v2o stats [--days N]        # 运行统计：原因码、成功路径、各阶段耗时、质量漂移
-v2o canary [report|rebase]  # 3 条固定视频各重跑 hy4 2 次，和冻结基线比，发现模型被悄悄换掉
+v2o canary [report|rebase [--run]]  # 3 条固定视频各重跑 hy4 2 次，和冻结基线比，发现模型被悄悄换掉
 v2o fetch '<URL>'           # 只抓取，不调模型（调试用）
-v2o gateway [start]         # 看 hy4 网关是否在线；start 用 detached-run 拉起（在 Terminal.app 里运行）
+v2o gateway [start|stop]    # 看 hy4 网关是否在线；start 用 detached-run 拉起（在 Terminal.app 里运行）
 v2o schedule on|off         # 每日定时处理收件箱
 ```
 
@@ -53,7 +54,8 @@ python3 tests/test_run.py       # 传给 Claude 的环境变量
 python3 tests/test_canary.py    # canary 判定
 python3 tests/test_gateway.py   # 网关存活判定、canary 离线时不跑
 python3 tests/test_card.py      # 发给网关的任务卡（笔记名、不外发本机路径）
-python3 tests/test_exit_codes.py  # 退出码与 references/exit_codes.tsv 一致
+python3 tests/test_exit_codes.py  # 退出码与 references/exit_codes.tsv 一致（ast 扫描）
+python3 tests/test_series.py    # 合集导入跳过会员视频、收件箱积压提示
 ```
 
 以上测试都不联网、不花额度。另有：
@@ -71,4 +73,4 @@ python3 tests/test_exit_codes.py  # 退出码与 references/exit_codes.tsv 一�
 | [references/playbook-agent.md](references/playbook-agent.md) | Claude 兜底的作业手册 |
 | [references/tutorial-beginner.md](references/tutorial-beginner.md) | 新手教程 |
 | [docs/REVIEW.md](docs/REVIEW.md) | 给外部评审的说明包 |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | 五轮评审建议的核实、实测证据与处理结果 |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 六轮评审建议的核实、实测证据与处理结果 |

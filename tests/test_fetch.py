@@ -192,6 +192,19 @@ class FailClassify(unittest.TestCase):  # 第五轮评审 #2：失败归类与�
         for err, want in self.SAMPLES:
             self.assertEqual(F.classify(err)[0], want, err)
 
+    def test_fixture_lines(self):  # 真实失败行 + 评审构造的误判样本（tests/fixture/fail_lines.tsv）
+        n = 0
+        for line in open(os.path.join(HERE, "fixture", "fail_lines.tsv"), encoding="utf-8"):
+            if line.startswith("#") or not line.strip():
+                continue
+            src, want, err = line.rstrip("\n").split("\t", 2)
+            self.assertEqual(F.classify(err.replace("\\n", "\n"))[0], want, f"{src}: {err}"); n += 1
+        self.assertGreaterEqual(n, 5)
+
+    def test_warning_lines_do_not_decide(self):  # WARNING 里出现 members-only 也不影响，按 ERROR 行判
+        self.assertEqual(F.classify("WARNING: members-only\nERROR: HTTP Error 429")[0], "rate_limit")
+        self.assertEqual(F.classify("WARNING: only a warning, Join this channel")[0], "age_or_member")  # 没有 ERROR 行才看全部
+
     def test_line_scrubbed_and_truncated(self):
         home = os.path.expanduser("~")
         cls, key = F.classify(f"ERROR: cookie=SESSDATA=abc123secret bad at {home}/x " + "y" * 300)

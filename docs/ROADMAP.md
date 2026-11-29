@@ -1,6 +1,6 @@
 # v2o 优化路线图
 
-五轮外部模型评审（各约 10 条建议，编号 #1–#10），每条先在本机核实，再排期实施。每个阶段完成时记下证据（命令和关键输出）；没验证的写 UNVERIFIED。
+六轮外部模型评审（各约 10 条建议，编号 #1–#10），每条先在本机核实，再排期实施。每个阶段完成时记下证据（命令和关键输出）；没验证的写 UNVERIFIED。
 
 ## 总览（截至 2026-11-29）
 
@@ -11,8 +11,9 @@
 | 第三轮 | 单条被拒不卡收件箱、Claude `--restricted` 并经真实 Claude 金丝雀验证、字幕来源降级、runs.jsonl 与 `v2o stats`、定标留出验证、知识点字数下限、知识点块切分去重、叙事类标题修复 | L2 注入成功率统计（权限层已拦住）；第二轮修订（拒绝 26/27 是「没有改善」）；多模型轮换；其余重构 |
 | 第四轮 | 云凭证不再传给 Claude、`gateway_reject` 原因码、同一条被拒后只重写 1 次；漂移按时长分桶比密度；`v2o canary`；`V2O_LLM_CTX` 默认 520000；抓取限流退避、`fetch_cookie`、ASR 分块断点续转 | 字幕特征判叙事类（样本混杂）；块级锚点下限（第三轮已测 AUC 0.63）；块间近重复（现有近似重复检查已能拦）；剩余重构；长视频分段 |
 | 第五轮 | canary 改冻结基线 + 对数比值单侧判定（每批 3×2）；抓取失败归类留证（实测 9/9 YouTube 失败是会员专属，改为不再重试）；`bot_check` 不再算 cookie；网关预检与 `v2o gateway`；同频道笔记名按行切（修空格 bug）；ctx 不外发本机路径；退出码登记表 | 长视频分段（≥90 分钟仅 2/46）；深度新指标（未验证，待 AUC 实验）；叙事频道清单；配对多模型比较（等有候选模型）；收件箱积压天数（收件箱条目没有加入日期）|
+| 第六轮 | classify 只看 ERROR 行、删过宽词、private 单列、永久失败要连续两次、`v2o retry`；canary 基线满 8 次、t 分位数、知识点主指标、`rebase --run`、新旧基线对比、盲区宽松判定；退出码 ast 扫描 + 动态标注（抓出漏登记的 series 4）；网关识别 new-api 形态、`v2o gateway stop`；合集导入跳过 subscriber_only（实测 9/9）；数据政策未记录时不发 focus；积压提示 | 深度指标 AUC 实验（按评审的设计，待做）；`kind` 必填字段判叙事（待做）；上游数据政策核对（用户）|
 
-当前：137 个测试（ladder 33、lint 33、guard 13、fetch 25、runs 8、run 3、canary 11、gateway 6、card 2、exit_codes 3）全部通过。
+当前：149 个测试（ladder 33、lint 33、guard 13、fetch 27、runs 8、run 3、canary 15、gateway 8、card 3、exit_codes 3、series 3）全部通过。
 
 ---
 
@@ -369,4 +370,45 @@
 - 退出码：`references/exit_codes.tsv` 登记 20 个（文件, 数字）组合；`tests/test_exit_codes.py` 扫描 `sys.exit(N)`、`die(N`、bash `exit N`、v2o_gateway 的 `return N`、v2o_run 的映射表，未登记就失败；登记了但代码里没有的也报。反向验证：删掉表里 v2o_llm 的 70，测试报 `scripts/v2o_llm.py: 70`。
 - `v2o status` 加「最近一次实跑 / 最近一次成功」；`v2o stats` 原因码加实跑列。
 - 测试：新增 `test_card.py` 2、`test_exit_codes.py` 3。全部 137 个通过。
+
+# 第六轮评审（2026-11-29）
+
+来源：外部模型对第六轮 `docs/REVIEW.md` 的评审（10 条）。它读了第五轮新代码和 yt-dlp 2026.11.23 源码。
+
+| # | 建议 | 核实 | 状态 |
+|---|---|---|---|
+| 1 | classify 会把真实失败误判成永久失败 | **属实**：评审的 3 个样本（WARNING 含 Premium + ERROR nsig、Private video、含「仅…可见」的中文句）在旧代码里全部归成 age_or_member | ✅ A |
+| 2 | canary：功效随 σ 变、5 次基线用 1.96 偏松、两项相关 | 推导核对同意 | ✅ C：基线满 8 次；t 分位数；知识点主指标（单侧 5%），字数只展示；σ>0.25 提示加跑 |
+| 3 | 建基线盲区 | 同意；还指出告警文案「确认后 rebase」会让用户一键接受退化 | ✅ C：`rebase --run`、盲区宽松判定、新旧基线对比 |
+| 4 | 导入时挡住会员视频 | **实测确认**：历史 9 条所在频道的扁平列表里 9/9 是 `subscriber_only`（本机 yt-dlp 2026.10.26；该频道最近 60 条里 25 条会员专属） | ✅ D |
+| 5 | 外发数据：focus、笔记名；核对上游 | 上游**不是 OpenRouter**（评审的推测）：new-api 里 hy4 走渠道 `hermes.nous.portal`，base `https://inference-api.nousresearch.com` | ✅ D：政策未记录时不发 focus，`v2o status` 显示政策；政策本身由用户核对（UNVERIFIED） |
+| 6 | 深度指标实验设计 | 同意（自然负样本、对抗灌水、窗口数混淆、按语言分开、30 篇人工校验） | ⏸ 按此设计另做 |
+| 7 | `kind` 必填 + 与免责声明一致性校验 | 零额外调用，可行 | ⏸ 改提示词需要 A/B，另做 |
+| 8 | 退出码扫描漏网写法 | **属实**，并且新扫描**抓出一个真实漏登记**：`v2o_series.py` 的 `sys.exit(4 if failed else 0)` | ✅ B |
+| 9 | 端口被别的服务占用也判在线；缺 stop | 属实（任何 HTTP 响应都算在线） | ✅ D：只认 new-api 形态；`v2o gateway stop`。自动关闭不适用：v2o 不自动拉起网关 |
+| 10 | 积压天数用文件修改时间近似 | 可行 | ✅ D |
+
+## 阶段 A 证据（classify）
+- 只在 `ERROR` 开头的行里匹配，没有 ERROR 行才看全部；`age_or_member` 删掉 premium、付费、仅.*可见、大会员（B 站文案没核对，不凭猜测写）；新类 `private` 不算永久。
+- 永久失败要连续两次：`v2o_run` 给 age_or_member / unavailable 的原因加「永久失败：」前缀，`v2o_inbox fail` 只有在上一次标记里也有这个前缀时才记满 3 次。新命令 `v2o retry [链接]` 清掉失败标记。
+- 回归样本 `tests/fixture/fail_lines.tsv`：1 条真实（会员专属）+ 4 条评审构造，逐条断言类别。
+- 测试：fetch 25 → 27（fixture、WARNING 不参与判定）；ladder 会员用例改为第一次 ×1、第二次 ×3、`v2o retry` 清掉 1 条。
+
+## 阶段 B 证据（退出码）
+- `tests/test_exit_codes.py` 改用 ast：`sys.exit` / `os._exit` / `SystemExit`（含 raise）/ v2o_fetch 的 `die(N`；常量须登记，非常量须同一行 `# exit: a,b` 且取值已登记。bash：`exit N` 须登记，`exit $x` 须标注。自测覆盖评审列的写法（条件表达式、变量、raise、os._exit、`(exit 4)`、`exit "$rc"`）。
+- 给 7 处动态退出加标注；新扫描报出 `scripts/v2o_series.py:157 退出码 4 未登记`，已登记。反向验证：删掉这一行登记，测试报同一条。
+
+## 阶段 C 证据（canary）
+- 模拟（直接调 `report()`，3×2，基线每条 10 次，各 1000 次）：σ=0.14 误报 5.1%、检出 −25% 99.6%、−15% 79.7%；σ=0.2 5.0% / 91.4% / 54.6%；σ=0.25 4.9% / 78.7% / 40.7%；σ=0.3 5.0% / 65.9% / 31.6%。
+- **取舍**：改成知识点单指标后，σ=0.14 时 −15% 的检出从 98%（两项各 1.96）降到 80%，因为字数的波动其实更小（实测 0.09–0.11）。仍按评审用知识点作主指标：字数可以靠灌水刷，知识点更接近质量。
+- 测试：canary 11 → 15（基线 7 次不判、盲区大幅退化告警 / 小幅不告警、新基线低于旧基线 75% 告警、连续两次 rebase 仍找到最近的完整旧基线、σ 大时提示功效不足）。
+- 现在真实历史：rebase 之后还没有新记录，报告提示运行 `v2o canary --runs 8`。
+
+## 阶段 D 证据
+- 网关：`/api/status` 实测返回 `{data:{system_name, version: v1.0.0-rc.49, …}, message, success: true}`。`check()` 返回 ok / foreign / down；200 但不是这个形态、404、500 都算 foreign。`v2o gateway stop`：只在 tmux 会话 `job-new-api` 存在时发 Ctrl-C，等它下线（**真实 stop 没跑过：网关正在用，UNVERIFIED**）。
+- 合集导入：`v2o_series.list_series()` 跳过 availability ∈ {subscriber_only, premium_only, needs_auth, private}，并在 stderr 报数。实测频道 `UCn4dfcINwD3_z41IDFPsFcA` 最近 60 条：subscriber_only 25、NA 35；历史 9 条失败全在 subscriber_only 里。
+- 外发：`card_ctx()` 在 `V2O_LLM_DATA_POLICY` 为空时去掉 `focus`；`v2o_run` 有 focus 时提示「关注点不会发给 hy4」。`v2o status` 首行显示数据政策。
+- 积压：`v2o_inbox.py age` 有待办时打印条数和收件箱文件几天没改，≥3 天加「可能在悄悄积压」。
+- 真实 `v2o status`：数据政策未记录、网关在线、最近一次实跑 2026-11-28T23:32（收件箱无待办，不显示积压）。
+- 测试：gateway 6 → 8；card 2 → 3；新增 `test_series.py` 3。全部 149 个通过。
 

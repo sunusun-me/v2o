@@ -28,6 +28,9 @@ v2o -s 每次检查这里的链接，只把新视频放进收件箱。一行一�
 """
 
 
+GATED = {"subscriber_only", "premium_only", "needs_auth", "private"}  # yt-dlp availability 取值；缺失不等于公开
+
+
 def list_series(url):
     """返回 (合集标题, [视频链接])，顺序与清单一致；失败时抛 RuntimeError。"""
     cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", url] + cookie_args()
@@ -47,7 +50,11 @@ def list_series(url):
     data = json.loads(r.stdout)
     if data.get("_type") != "playlist":
         raise RuntimeError("这是单个视频，不是合集，请用 v2o add")
-    urls = [e.get("webpage_url") or e.get("url") for e in data.get("entries") or [] if e]
+    ents = [e for e in data.get("entries") or [] if e]
+    gated = [e for e in ents if e.get("availability") in GATED]  # 第六轮 #4：会员 / 付费 / 需登录 / 私享，导入时就跳过
+    if gated:
+        print(f"跳过 {len(gated)} 条受限视频（{', '.join(sorted({e['availability'] for e in gated}))}）：{url}", file=sys.stderr)
+    urls = [e.get("webpage_url") or e.get("url") for e in ents if e not in gated]
     return data.get("title") or url, [u for u in urls if u]
 
 
@@ -154,7 +161,7 @@ def main():
         json.dump(state, f, ensure_ascii=False, indent=2)
     os.replace(STATE + ".tmp", STATE)
     print(f"共新增 {total} 条到收件箱" + ("，运行 v2o inbox 开始处理" if total else ""))
-    sys.exit(4 if failed else 0)
+    sys.exit(4 if failed else 0)  # exit: 0,4
 
 
 if __name__ == "__main__":

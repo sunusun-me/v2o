@@ -1,0 +1,6 @@
+# 抓取失败归类回归样本（第六轮 #1）。来源：real=本机真实 stderr；review=评审构造。列：来源<TAB>期望类别<TAB>stderr（\n 表示换行）
+real	age_or_member	ERROR: [youtube] 6aekONt8PfY: Join this channel to get access to members-only content like this video, and other exclusive perks.
+review	extractor_broken	WARNING: [youtube] x: Premium tier unavailable\nERROR: [youtube] x: Unable to extract nsig function code
+review	private	ERROR: [youtube] x: Private video. Sign in if you've been granted access to this video
+review	network	ERROR: 这个视频仅在部分地区可见 网络超时 timed out
+review	extractor_broken	WARNING: [youtube] members-only badge missing\nERROR: [youtube] x: Requested format is not available

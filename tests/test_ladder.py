@@ -40,6 +40,11 @@ class Gateway:
             def log_message(self, *a):
                 pass
 
+            def do_GET(self):  # 网关预检：返回 new-api 的 /api/status 形态
+                b = json.dumps({"success": True, "message": "", "data": {"system_name": "New API"}}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers()
+                self.wfile.write(b)
+
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 body = json.loads(raw)
@@ -242,8 +247,15 @@ class Ladder(unittest.TestCase):
         p, claude, notes = self.run_v2o(gw.port, prep=prep, args=["inbox"])
         self.assertEqual(self.runs()[0].get("fail_class"), "age_or_member")
         inbox = open(f"{self.home}/videos.md").read()
-        self.assertIn("v2o失败×3", inbox)
-        self.assertIn("会员专属", inbox)
+        self.assertIn("v2o失败×1: 永久失败：会员专属", inbox)  # 第六轮 #1：第一次只记 1 次
+        env = dict(os.environ, PATH=f"{self.home}/bin:/usr/bin:/bin:/opt/homebrew/bin", HOME=self.home,
+                   V2O_CONFIG=f"{self.home}/config.sh", V2O_CACHE=f"{self.home}/cache",
+                   V2O_LLM_BASE=f"http://127.0.0.1:{gw.port}/v1", V2O_LLM_KEY="k")
+        subprocess.run([f"{SKILL}/bin/v2o", "inbox"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertIn("v2o失败×3", open(f"{self.home}/videos.md").read())  # 连续第二次才记满
+        r = subprocess.run([f"{SKILL}/bin/v2o", "retry"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertIn("已清掉 1 条", r.stdout)
+        self.assertNotIn("v2o失败", open(f"{self.home}/videos.md").read())
 
     def test_gateway_down_claude_mode_still_fetches(self):  # V2O_GATEWAY_DOWN=claude：不做预检，照旧回退
         p, claude, notes = self.run_v2o(free_port(), extra_env={"V2O_GATEWAY_DOWN": "claude"})

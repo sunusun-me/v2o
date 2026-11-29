@@ -5,7 +5,7 @@
 用法:
   v2o_canary.py run [--runs N]     跑 N 轮（默认 2，V2O_CANARY_RUNS）后输出报告；只调 hy4，写临时 vault，不碰真实 vault
   v2o_canary.py report             只看报告
-  v2o_canary.py rebase [原因]      有意改了模型 / 提示词 / 质检规则后重设基线
+  v2o_canary.py rebase [--run] [原因]  有意改了模型 / 提示词 / 质检规则后重设基线；--run 立刻跑满新基线（8 轮）
   v2o_canary.py seed <bench目录>…  把已有的 v2o_bench.py 输出导入历史（建立基线用）
 视频: V2O_CANARY_IDS（空格分隔的缓存目录名），默认一条讲座、一条访谈、一条叙事类。
 历史: $V2O_CACHE/canary.jsonl，每行一次（视频 × 运行）的结果，带模型名、提示词和质检规则的哈希。
@@ -20,10 +20,13 @@ SKILL = os.path.dirname(HERE)
 CACHE = os.path.expanduser(os.environ.get("V2O_CACHE", "~/.cache/v2o"))
 HIST = f"{CACHE}/canary.jsonl"
 IDS = (os.environ.get("V2O_CANARY_IDS") or "youtube-R4KL-xeNYZE youtube-XDCnpgTcQMo bilibili-BV1Toxx6nEAd").split()
-MIN_HIST = 5      # 每条视频基线至少几次成功才判定
+MIN_HIST = 8      # 每条视频基线至少几次成功才判定（第六轮 #2：5 次时 σ 估计误差约 20%）
 BASE_N = 10       # 基线取 rebase 之后每条视频最早的几次成功，之后冻结
-Z = 1.96          # 单侧；知识点、字数两项各约 2.5%，合计误报约 5%
+Z = 1.645         # 单侧 5%，只用于主指标「知识点」；按基线自由度换成 t 分位数（第六轮 #2）
 SIGMA_FLOOR = 0.08
+SIGMA_WARN = 0.25  # σ 超过它时 3×2 的功效明显下降，提示加跑
+BLIND_FLOOR = 0.60  # 建新基线期间，相对旧基线降到这以下才告警（只抓大幅退化）
+REBASE_DROP = 0.75  # 新基线建好后，若比旧基线低到这以下，提醒确认是不是预期的变化
 RUNS = int(os.environ.get("V2O_CANARY_RUNS", "2"))  # 每次 v2o canary 默认跑几轮（3 条 × 2 = 6 次）
 
 
@@ -74,60 +77,110 @@ def batch_of(r):
     return r.get("batch") or r.get("dir") or r.get("ts")
 
 
-def report(hist):
-    """冻结基线 + 对数比值单侧判定（第五轮评审 #1）。
+def t_quantile(z, df):
+    """标准正态分位数 z → 自由度 df 的 t 分位数（Cornish-Fisher 近似，df≥5 时误差 <1%）。"""
+    if df <= 0:
+        return z
+    return z + (z ** 3 + z) / (4 * df) + (5 * z ** 5 + 16 * z ** 3 + 3 * z) / (96 * df ** 2)
 
-    基线：最近一次 rebase 标记之后，每条视频最早的 BASE_N 次成功记录，之后不再变（模型退化后坏记录不会混进来）。
-    判定：最新一批（同一次 v2o canary 的所有轮）里每次成功运行算 log(值 / 本视频基线中位数)，取平均 m；
-          σ 取基线里各视频对数值的合并标准差（下限 SIGMA_FLOOR），
-          SE = σ·sqrt(1/n + π/(2·nb·nv))（n 本批次数、nb 每条基线次数、nv 视频数），m < −Z·SE 才告警，只看下降。
+
+def baseline(seg):
+    """每条视频最早 BASE_N 次成功（冻结）。"""
+    return {v: [r for r in seg if r["id"] == v and r.get("rc") == 0 and r.get("kp") and r.get("chars")][:BASE_N]
+            for v in IDS}
+
+
+def full(base):
+    return all(len(base[v]) >= MIN_HIST for v in IDS)
+
+
+def geo_ratio(rows, base, k):
+    """rows 相对 base 各视频中位数的对数比值均值 → 比值。"""
+    xs = [math.log(r[k]) - math.log(statistics.median(x[k] for x in base[r["id"]])) for r in rows if base.get(r["id"])]
+    return math.exp(sum(xs) / len(xs)) if xs else None
+
+
+def report(hist):
+    """冻结基线 + 对数比值单侧判定（第五轮 #1，第六轮 #2 #3 调整）。
+
+    基线：最近一次 rebase 之后，每条视频最早的 BASE_N 次成功，之后不再变；每条满 MIN_HIST 次才判定。
+    判定：最新一批（同一次 v2o canary 的所有轮）每次成功运行算 log(值 / 本视频基线中位数)，取平均 m；
+          σ 取基线各视频对数值的合并标准差（下限 SIGMA_FLOOR），自由度 df = 基线次数 − 视频数；
+          SE = σ·sqrt(1/n + π/(2·nb·nv))；主指标「知识点」m < −t(df)·SE 告警（单侧 5%）；字数只展示。
+    建基线期间：若有旧基线（上一次 rebase 之前那段），本批相对旧基线降到 BLIND_FLOOR 以下就告警。
+    新基线建好后：打印新基线 / 旧基线；低于 REBASE_DROP 提醒确认（防止一键 rebase 接受了退化的模型）。
     """
     if not hist:
         return "还没有 canary 记录：运行 v2o canary（或 v2o_canary.py seed <bench 目录> 导入旧结果）。"
-    k0 = max((i for i, r in enumerate(hist) if r.get("rebase")), default=-1)
+    marks = [i for i, r in enumerate(hist) if r.get("rebase")]
+    k0 = marks[-1] if marks else -1
     seg = [r for r in hist[k0 + 1:] if r.get("id") in IDS]
+    old = None  # 往前找最近一段满了的基线（连续 rebase 时跳过中间没建满的段）
+    bounds = [-1] + marks
+    for a, b in zip(reversed(bounds[:-1]), reversed(bounds[1:])):
+        cand = baseline([r for r in hist[a + 1:b] if r.get("id") in IDS])
+        if full(cand):
+            old = cand
+            break
     out, alarms, notes = [], [], []
-    base, used = {}, set()
-    for vid in IDS:
-        ok = [r for r in seg if r["id"] == vid and r.get("rc") == 0 and r.get("kp") and r.get("chars")][:BASE_N]
-        base[vid] = ok
-        used.update(id(r) for r in ok)
+    base = baseline(seg)
+    used = {id(r) for v in IDS for r in base[v]}
     if not seg:
-        return f"canary：基线已在 {hist[k0]['rebase'][:16]} 重设，还没有新记录；运行 v2o canary 建基线（每条需 {MIN_HIST} 次）"
+        return (f"canary：基线已在 {hist[k0]['rebase'][:16]} 重设，还没有新记录；"
+                f"运行 v2o canary --runs {MIN_HIST} 建基线（每条需 {MIN_HIST} 次）")
     last_b = batch_of(seg[-1])
-    cur = [r for r in seg if batch_of(r) == last_b and id(r) not in used]
-    short = [v for v in IDS if len(base[v]) < MIN_HIST]
+    batch_rows = [r for r in seg if batch_of(r) == last_b]
+    cur = [r for r in batch_rows if id(r) not in used]
     head_base = "，".join(f"{v} {len(base[v])}" for v in IDS)
-    for r in cur:
+    for r in batch_rows:
         if r.get("rc") != 0:
             alarms.append(f"{r['id']} 退出码 {r.get('rc')}")
-    if short:
-        out.append(f"基线还在建（每条需 {MIN_HIST} 次成功，现在：{head_base}）；这一批计入基线，不做判定")
+    if not full(base):
+        out.append(f"基线还在建（每条需 {MIN_HIST} 次成功，现在：{head_base}）；这一批计入基线，不做常规判定")
+        good_b = [r for r in batch_rows if r.get("rc") == 0 and r.get("kp")]
+        if old and good_b:
+            g = geo_ratio(good_b, old, "kp")
+            out.append(f"盲区宽松判定：本批知识点为旧基线的 {g:.0%}（低于 {BLIND_FLOOR:.0%} 才告警）")
+            if g < BLIND_FLOOR:
+                alarms.append(f"建基线期间知识点降到旧基线的 {g:.0%}（大幅退化）")
     elif not cur:
         out.append(f"最新一批的记录都在基线里（基线：{head_base}），没有可判定的新运行")
     else:
         good = [r for r in cur if r.get("rc") == 0 and r.get("kp") and r.get("chars")]
         nb = sum(len(base[v]) for v in IDS) / len(IDS)
-        for k, lab in (("kp", "知识点"), ("chars", "字数")):
+        for k, lab, primary in (("kp", "知识点", True), ("chars", "字数", False)):
             meds = {v: math.log(statistics.median(r[k] for r in base[v])) for v in IDS}
             resid = [math.log(r[k]) - meds[r["id"]] for v in IDS for r in base[v]]
-            sigma = max(SIGMA_FLOOR, math.sqrt(sum(x * x for x in resid) / max(1, len(resid) - len(IDS))))
+            df = max(1, len(resid) - len(IDS))
+            sigma = max(SIGMA_FLOOR, math.sqrt(sum(x * x for x in resid) / df))
             if not good:
                 continue
             m = sum(math.log(r[k]) - meds[r["id"]] for r in good) / len(good)
             se = sigma * math.sqrt(1 / len(good) + math.pi / (2 * nb * len(IDS)))
-            thr = -Z * se
-            out.append(f"{lab}：本批 {len(good)} 次，为基线中位数的 {math.exp(m):.0%}（告警线 {math.exp(thr):.0%}，σ={sigma:.2f}）")
-            if m < thr:
-                alarms.append(f"{lab}降到基线的 {math.exp(m):.0%}（告警线 {math.exp(thr):.0%}）")
+            thr = -t_quantile(Z, df) * se
+            if primary:
+                out.append(f"{lab}（主指标）：本批 {len(good)} 次，为基线中位数的 {math.exp(m):.0%}"
+                           f"（告警线 {math.exp(thr):.0%}，σ={sigma:.2f}，df={df}）")
+                if m < thr:
+                    alarms.append(f"{lab}降到基线的 {math.exp(m):.0%}（告警线 {math.exp(thr):.0%}）")
+                if sigma > SIGMA_WARN:
+                    out.append(f"  σ={sigma:.2f} 偏大，本批功效不足：建议 v2o canary --runs 4 加跑")
+            else:
+                out.append(f"{lab}：本批为基线中位数的 {math.exp(m):.0%}（σ={sigma:.2f}，只展示）")
         bg = [r.get("ground") or 0 for v in IDS for r in base[v]]
         cg = [r.get("ground") or 0 for r in good]
         if cg:
             out.append(f"事实问题：本批平均 {sum(cg) / len(cg):.1f}，基线平均 {sum(bg) / len(bg):.1f}（只展示，不判定）")
+    if old and full(base):
+        rows = [r for v in IDS for r in base[v]]
+        g = geo_ratio(rows, old, "kp")
+        out.append(f"新基线 / 旧基线：知识点 {g:.0%}，字数 {geo_ratio(rows, old, 'chars'):.0%}")
+        if g < REBASE_DROP:
+            alarms.append(f"新基线知识点只有旧基线的 {g:.0%}：确认这是预期的变化，而不是 rebase 时接受了退化的模型")
     bm = collections.Counter(r.get("model") for v in IDS for r in base[v] if r.get("model"))
     for r in cur:
         if bm and r.get("model") and r["model"] != bm.most_common(1)[0][0]:
-            alarms.append(f"{r['id']} 模型名变了：{bm.most_common(1)[0][0]} → {r['model']}（确认后可 v2o canary rebase）")
+            alarms.append(f"{r['id']} 模型名变了：{bm.most_common(1)[0][0]} → {r['model']}（先确认是不是预期的替换，再 rebase）")
             break
     for k, lab in (("prompt_sha", "提示词"), ("lint_sha", "质检规则")):
         bh = [r.get(k) for v in IDS for r in base[v] if r.get(k)]
@@ -135,8 +188,9 @@ def report(hist):
         if bh and ch and ch[-1] != bh[-1]:
             notes.append(lab)
     if notes:
-        out.append("（" + "、".join(notes) + "在基线之后改过：偏移可能是我们自己的改动；确认无误后运行 v2o canary rebase 重设基线）")
-    head = (f"canary {len(IDS)} 条视频，最新一批 {len(cur)} 次，基线每条 {head_base} 次；"
+        out.append("（" + "、".join(notes) + "在基线之后改过：偏移可能是我们自己的改动。确认是自己的改动后再 "
+                   "v2o canary rebase --run；rebase 之后报告会给出新旧基线对比）")
+    head = (f"canary {len(IDS)} 条视频，最新一批 {len(batch_rows)} 次，基线每条 {head_base} 次；"
             + ("⚠️ " + "；".join(alarms) if alarms else "无告警"))
     return "\n".join([head] + out)
 
@@ -146,8 +200,8 @@ def main():
     if a[0] == "run":
         sys.path.insert(0, HERE)
         import v2o_gateway as gateway
-        if not gateway.alive():  # 先查网关：不在就别跑 bench，也不写历史
-            print(f"网关不可用（{gateway.root()} 连不上），canary 没有运行；{gateway.START_HINT}后重跑", file=sys.stderr)
+        if (w := gateway.why_down()):  # 先查网关：不在就别跑 bench，也不写历史
+            print(f"网关不可用（{w}），canary 没有运行；{gateway.START_HINT}后重跑", file=sys.stderr)
             sys.exit(6)
         n = int(a[a.index("--runs") + 1]) if "--runs" in a else RUNS
         batch = time.strftime("%Y%m%d-%H%M%S")
@@ -168,8 +222,12 @@ def main():
         append(rows)
         print(f"导入 {len(rows)} 条")
     elif a[0] == "rebase":  # 有意换了模型 / 提示词 / 质检规则之后：之后的前 BASE_N 次重新做基线
-        append([{"rebase": time.strftime("%Y-%m-%dT%H:%M:%S"), "why": " ".join(a[1:])}])
+        go = "--run" in a
+        why = " ".join(x for x in a[1:] if x != "--run")
+        append([{"rebase": time.strftime("%Y-%m-%dT%H:%M:%S"), "why": why}])
         print(f"已重设基线：之后每条视频的前 {BASE_N} 次成功运行作为新基线（至少 {MIN_HIST} 次才开始判定）")
+        if go:  # 第六轮 #3：rebase 后立刻把基线跑满，盲区从几天缩到十几分钟
+            os.execv(sys.executable, [sys.executable, __file__, "run", "--runs", str(MIN_HIST)])
     elif a[0] == "report":
         print(report(load()))
     else:

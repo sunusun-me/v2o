@@ -33,8 +33,9 @@ COOKIE_BAD = []  # 本次抓取中发现的 cookie 问题（过期 / 站点要�
 FAIL_CLASSES = [
     ("rate_limit", re.compile(r"HTTP Error (412|429|567)|Too Many Requests|rate.?limit", re.I)),
     ("bot_check", re.compile(r"not a bot|confirm you.?re not|bot detection|captcha", re.I)),
-    ("age_or_member", re.compile(r"confirm your age|age.?restrict|members.?only|join this channel|private video|"
-                                 r"premium|大会员|付费|仅.*可见", re.I)),
+    # 第六轮 #1：去掉过宽的 premium / 付费 / 仅.*可见 / 大会员（B 站真实报错文案未核对，不凭猜测写）
+    ("age_or_member", re.compile(r"confirm your age|age.?restrict|members.?only|join this channel", re.I)),
+    ("private", re.compile(r"Private video", re.I)),  # 补 cookie 可能就能抓，不算永久失败
     ("unavailable", re.compile(r"Video unavailable|has been removed|available in your country|geo.?restrict|"
                                r"does not exist|404: Not Found|视频不见了|稿件不可见", re.I)),
     ("extractor_broken", re.compile(r"Unable to extract|nsig|Requested format is not available|player response|"
@@ -48,12 +49,14 @@ STALE_DAYS = 30
 
 
 def classify(stderr):
-    """→ (类别, 关键行)。关键行取第一条匹配所在行（没有就取最后一条 ERROR 行或最后一行），截断到 200 字符，
+    """→ (类别, 关键行)。先只在 ERROR 行里按 FAIL_CLASSES 顺序匹配（WARNING 不参与，第六轮 #1），
+    没有 ERROR 行才退回全部行。关键行取匹配行（没有就取最后一条 ERROR 行或最后一行），截断到 200 字符，
     去掉 cookie 值和本机家目录。"""
     lines = [l.strip() for l in (stderr or "").splitlines() if l.strip()]
+    errs = [l for l in lines if l.startswith("ERROR")] or lines
     cls, key = "other", None
     for name, rx in FAIL_CLASSES:
-        hit = next((l for l in lines if rx.search(l)), None)
+        hit = next((l for l in errs if rx.search(l)), None)
         if hit:
             cls, key = name, hit
             break
@@ -95,7 +98,7 @@ def die(code, *msg):
         log("cookie 问题：", "；".join(COOKIE_BAD), "——重新导出 cookies.txt 或运行 agent-reach login bilibili 后重试")
         code = 5
     write_fail(code, msg)
-    sys.exit(code)
+    sys.exit(code)  # exit: 3,4,5
 
 
 def ytdlp(args, check=True):
