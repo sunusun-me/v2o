@@ -54,11 +54,13 @@ class Guard(unittest.TestCase):
         edited = GOOD.replace("[[圆圈舞]]", "圆圈舞").replace("[[偏振光]]", "偏振光")
         self.assertFalse(self.ok(edited)[0])
 
-    def test_coverage_fix_with_few_new_fact_flags_accepted(self):  # 回放暴露：补齐时段但带来 2 个新词被整体拒绝
-        # 夹具在 04:00–06:00 只有 1 个知识点（偏薄）；修订补一条，并带进一个字幕里没有的英文词
-        fixed = GOOD.replace("- **[[气味]]**", "- **[[花蜜质量]]**：Nectar 越好跳舞越多 [05:00]\n- **[[气味]]**")
-        good, g = revise_ok(self.W, GOOD, fixed)
+    def test_coverage_fix_with_few_new_fact_flags_accepted(self):  # 回放暴露：补齐覆盖但带来新词被整体拒绝
+        # 6 分钟视频知识点下限是 6；草稿删掉一个（5 个，覆盖问题 1），修订补一个并带进一个字幕里没有的英文词
+        thin = GOOD.replace("- **[[偏振光]]**：阴天时判断太阳位置 [04:00]\n", "")
+        fixed = thin.replace("- **[[气味]]**", "- **[[花蜜质量]]**：Nectar 越好跳舞越多 [05:00]\n- **[[气味]]**")
+        good, g = revise_ok(self.W, thin, fixed)
         self.assertTrue(good, g)
+        self.assertEqual(g["ground"], [0, 1])
 
 
 class TrimLinks(unittest.TestCase):

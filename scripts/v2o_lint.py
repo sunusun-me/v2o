@@ -21,10 +21,13 @@ LIMITS = {
     "MIN_PER_MIN": 80,       # 正文参考字数 = 视频分钟数 × 该值（3000–10000）；只记录，不触发修订 …
     "MIN_FLOOR": 3000,       # （实测：笔记长度基本不随时长增长，2 小时以上的视频永远到不了按时长算的下限）
     "MIN_CAP": 10000,
-    "WINDOWS": 8,            # 把视频切成多少个时段检查覆盖（每段至少 120 秒）
-    "WIN_TS": 2,             # 每个时段至少引用几个不同时间戳
-    "WIN_KP": 2,             # 每个时段至少几个知识点（以知识点行里的第一个时间戳归段）
-    "GAP_MIN": 600,          # 连续无引用的跨度上限（秒）= max(该值, 时长 / 10)
+    # 以下覆盖与深度阈值用 37 篇 Claude 写的 vault 笔记定标（docs/ROADMAP.md 阶段 D）：
+    "WIN_SEC": 600,          # 覆盖时段固定 10 分钟（时长 / 10 分钟取整，至少 1 段）
+    "WIN_KP": 1,             # 每个时段至少几个知识点（以知识点块里的第一个时间戳归段）
+    "GAP_MAX": 480,          # 连续无引用的跨度上限（秒），不随时长放大
+    "KP_BASE": 14,           # 知识点下限 = min(KP_CAP, KP_BASE + KP_PER_MIN × 分钟, 分钟)
+    "KP_PER_MIN": 0.05,
+    "KP_CAP": 25,
     "LINKS_MAX": 30,         # 双链超过这个数就确定性裁剪 …
     "LINKS_KEEP": 25,        # … 裁到这个数
 }
@@ -86,46 +89,67 @@ def load_work(W):
     return tr, lines, dur or (lines[-1][0] + 60 if lines else 0)
 
 
+def kp_times(body):
+    """每个知识点块（从「- **」到下一个块）的第一个时间戳（秒）。"""
+    out, cur = [], None
+    for ln in body.splitlines():
+        if re.match(r"^- \*\*", ln):
+            cur = [ln]; out.append(cur)
+        elif cur is not None and ln.startswith("  "):
+            cur.append(ln)
+        else:
+            cur = None
+    res = []
+    for b in out:
+        m = TS.search("\n".join(b))
+        if m:
+            res.append(to_sec(m[1]))
+    return res
+
+
 def under(note, tr, lines, dur):
-    """覆盖检查（逐时段）。返回 (问题列表, 补写材料 [(起, 止, 字幕原文)], 统计)。
-    - 每个时段：不同时间戳 ≥ WIN_TS、知识点 ≥ WIN_KP；
-    - 连续无引用的跨度 ≤ max(GAP_MIN, 时长/10)；
-    - 正文字数只记录（need_chars），不算问题。"""
+    """覆盖与深度检查。返回 (问题列表, 补写材料 [(起, 止, 字幕原文)], 统计)。
+    - 每 10 分钟时段至少 WIN_KP 个知识点；连续无引用 ≤ GAP_MAX 秒；
+    - 知识点总数 ≥ min(KP_CAP, KP_BASE + KP_PER_MIN×分钟, 分钟)；
+    - 正文字数只记录（need_chars），不算问题。
+    定标：Claude 基线 97% 通过；「删掉后半」「只留前 1/3」100% 拦下，「挖空中间 1/3」84%，「隔一删一」81%（由知识点下限拦）。"""
     body = body_of(note)
-    issues, st = [], {"thin": [], "big_gaps": [], "windows": 0,
+    issues, st = [], {"thin": [], "big_gaps": [], "windows": 0, "kp_short": 0,
                       "need_chars": int(min(LIMITS["MIN_CAP"], max(LIMITS["MIN_FLOOR"], LIMITS["MIN_PER_MIN"] * dur / 60)))}
     if not (dur and lines):
         return issues, [], st
     used = sorted({to_sec(m[1]) for m in TS.finditer(body)})
-    kp_ts = []
-    for ln in body.splitlines():
-        if re.match(r"^- \*\*", ln):
-            m = TS.search(ln)
-            if m:
-                kp_ts.append(to_sec(m[1]))
-    win = max(120, dur / LIMITS["WINDOWS"])
-    wins, t = [], 0
-    while t < dur:
-        a, b = t, min(dur, t + win)
+    kps = kp_times(body)
+    n = max(1, round(dur / LIMITS["WIN_SEC"]))
+    win = dur / n
+    wins = []
+    for i in range(n):
+        a, b = i * win, (i + 1) * win
         txt = "".join(f"[{hms(x)}] {y}\n" for x, y in lines if a <= x < b)
         if txt.strip():
-            nts = sum(1 for u in used if a <= u < b)
-            nkp = sum(1 for u in kp_ts if a <= u < b)
-            wins.append((nts, nkp, a, b, txt))
-        t += win
+            wins.append((sum(1 for t in kps if a <= t < b), a, b, txt))
     st["windows"] = len(wins)
-    thin = [w for w in wins if w[0] < LIMITS["WIN_TS"] or w[1] < LIMITS["WIN_KP"]]
-    st["thin"] = [(a, b) for _, _, a, b, _ in thin]
+    thin = [w for w in wins if w[0] < LIMITS["WIN_KP"]]
+    st["thin"] = [(a, b) for _, a, b, _ in thin]
     if thin:
-        issues.append("这些时段内容偏薄（不同时间戳 <%d 或知识点 <%d），补写该时段的论点：" % (LIMITS["WIN_TS"], LIMITS["WIN_KP"]) +
-                      "、".join(f"{hms(a)}–{hms(b)}（时间戳 {n}、知识点 {k}）" for n, k, a, b, _ in thin))
-    limit = max(LIMITS["GAP_MIN"], dur / 10)
+        issues.append("这些时段没有任何知识点，补写该时段的论点：" + "、".join(f"{hms(a)}–{hms(b)}" for _, a, b, _ in thin))
     pts = [0] + used + [dur]
-    st["big_gaps"] = [(x, y) for x, y in zip(pts, pts[1:]) if y - x > limit]
+    st["big_gaps"] = [(x, y) for x, y in zip(pts, pts[1:]) if y - x > LIMITS["GAP_MAX"]]
     if st["big_gaps"]:
-        issues.append(f"这些区间超过 {int(limit // 60)} 分钟没有任何引用：" +
+        issues.append(f"这些区间超过 {LIMITS['GAP_MAX'] // 60} 分钟没有任何引用：" +
                       "、".join(f"{hms(x)}–{hms(y)}" for x, y in st["big_gaps"]))
-    material = [(a, b, txt) for _, _, a, b, txt in sorted(thin, key=lambda w: (w[0] + w[1], w[2]))[:4]]
+    m = dur / 60
+    need_kp = int(min(LIMITS["KP_CAP"], LIMITS["KP_BASE"] + LIMITS["KP_PER_MIN"] * m, m))
+    st["need_kp"] = need_kp
+    if len(kps) < need_kp:
+        st["kp_short"] = 1
+        issues.append(f"知识点只有 {len(kps)} 个，{int(m)} 分钟的视频至少应有 {need_kp} 个：从下附字幕里补写遗漏的论点。")
+    # 补写材料：先给空时段和长空白所在时段，再给知识点最稀的时段
+    gap_wins = [w for w in wins if any(x < w[2] and y > w[1] for x, y in st["big_gaps"])]
+    pick = thin + [w for w in gap_wins if w not in thin]
+    if st["kp_short"]:
+        pick += [w for w in sorted(wins, key=lambda w: w[0]) if w not in pick]
+    material = [(a, b, txt) for _, a, b, txt in pick[:4]]
     return issues, material, st
 
 
@@ -382,7 +406,7 @@ def lint(note, W=None):
         u, gaps, ust = under(note, tr, lines, dur)
         issues += u
         stats["under_n"], stats["gaps"] = len(u), gaps
-        stats["under_score"] = len(ust["thin"]) + len(ust["big_gaps"])
+        stats["under_score"] = len(ust["thin"]) + len(ust["big_gaps"]) + ust["kp_short"]
         stats["need_chars"] = ust["need_chars"]
         stats["coverage"] = f"{ust['windows'] - len(ust['thin'])}/{ust['windows']}"
         try:

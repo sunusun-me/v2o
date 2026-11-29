@@ -4,7 +4,7 @@ import json, os, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
-from v2o_lint import cites, ground  # noqa: E402
+from v2o_lint import cites, ground, under  # noqa: E402
 
 CTX = {"title": "Spanda Kārikā 精读", "channel": "snowsir", "description": ""}
 
@@ -111,6 +111,30 @@ class Cites(unittest.TestCase):  # 第二轮评审 #4：引用时间戳造假 / 
     def test_evidence_a_few_minutes_later_ok(self):  # 引话题开始 02:00，依据在 05:00（后 3 分钟内）
         st = cite_flags("- **[[成本]]**：话题开始 [02:00]\n  - 依据/例子：约 4000 美元，用 Python 实现\n")
         self.assertEqual(st["misplaced"], 0)
+
+
+L30 = [(t, f"第{t}秒") for t in range(0, 1800, 60)]
+TR30 = "\n".join(f"[{t // 60:02d}:00] {x}" for t, x in L30)
+
+
+def note30(times):
+    return "---\ntitle: x\n---\n" + "".join(f"- **[[点{i}]]**：内容 [{t // 60:02d}:00]\n" for i, t in enumerate(times))
+
+
+class Coverage(unittest.TestCase):  # 阶段 D：用 37 篇 Claude 笔记定标的覆盖与知识点下限
+    def test_full_note_passes(self):
+        issues, _, st = under(note30(range(0, 1800, 110)), TR30, L30, 1800)  # 17 个知识点、均匀分布
+        self.assertEqual(issues, [])
+
+    def test_back_half_removed_flagged(self):
+        issues, mat, st = under(note30(range(0, 900, 55)), TR30, L30, 1800)
+        self.assertTrue(st["thin"] or st["big_gaps"])
+        self.assertTrue(mat)  # 附了补写材料
+
+    def test_every_other_removed_flagged_by_kp_floor(self):  # 30 分钟下限 min(25, 14+1.5, 30) = 15
+        issues, _, st = under(note30(range(0, 1800, 220)), TR30, L30, 1800)
+        self.assertEqual(st["kp_short"], 1)
+        self.assertEqual(st["need_kp"], 15)
 
 
 if __name__ == "__main__":
