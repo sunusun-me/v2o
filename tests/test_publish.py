@@ -112,6 +112,23 @@ class Publish(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout)
         self.assertNotIn("only_on_github.md", git("ls-tree", "-r", "--name-only", "main", cwd=self.bare))  # --prune 才删
 
+    def test_binary_blocked_unless_allowed(self):
+        open(f"{self.skill}/blob.bin", "wb").write(b"\x00\x01\x02binary\x00")
+        p = self.pub("--yes")
+        self.assertEqual(p.returncode, 1); self.assertIn("二进制", p.stdout); self.assertIn("blob.bin", p.stdout)
+        self.assertEqual(len(self.remote_log()), 1)
+        p = self.pub("--yes", "--allow-binary")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertIn("blob.bin", git("ls-tree", "-r", "--name-only", "main", cwd=self.bare))
+
+    def test_pruning_binary_is_allowed(self):
+        seed = f"{self.d}/seed"
+        open(f"{seed}/old.pyc", "wb").write(b"\x00pyc\x00")
+        git("add", "-A", cwd=seed); git("commit", "-q", "-m", "pyc", cwd=seed); git("push", "-q", "origin", "main", cwd=seed)
+        p = self.pub("--yes", "--prune")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertNotIn("old.pyc", git("ls-tree", "-r", "--name-only", "main", cwd=self.bare))
+
     def test_source_has_no_force_push(self):
         src = open(SCRIPT_SRC, encoding="utf-8").read()
         for word in ("--force", "--force-with-lease", "push -f", '"-f"', "+refs"):

@@ -54,7 +54,7 @@ def skipped(name):
 def local_files():
     out = []
     for d, dirs, files in os.walk(SKILL):
-        dirs[:] = [x for x in dirs if not skipped(x)]
+        dirs[:] = [x for x in dirs if x != ".git"]  # 远端残留的 __pycache__/.pyc 也要能被 --prune 找到
         for f in files:
             if not skipped(f):
                 out.append(os.path.relpath(os.path.join(d, f), SKILL))
@@ -72,10 +72,10 @@ def sync_files(dst):
         shutil.copy2(src, to)
     gone = []
     for d, dirs, files in os.walk(dst):
-        dirs[:] = [x for x in dirs if not skipped(x)]
+        dirs[:] = [x for x in dirs if x != ".git"]  # 远端残留的 __pycache__/.pyc 也要能被 --prune 找到
         for f in files:
             rel = os.path.relpath(os.path.join(d, f), dst)
-            if rel not in mine and not skipped(f):
+            if rel not in mine:
                 gone.append(rel)
     return sorted(gone)
 
@@ -110,13 +110,13 @@ def confirm(a):
 
 
 def parse(argv):
-    a = {"msg": None, "dry": False, "yes": False, "prune": False, "keep": False}
+    a = {"msg": None, "dry": False, "yes": False, "prune": False, "keep": False, "allow-binary": False}
     i = 0
     while i < len(argv):
         x = argv[i]
         if x == "-m" and i + 1 < len(argv):
             a["msg"] = argv[i + 1]; i += 1
-        elif x in ("--dry-run", "--yes", "--prune", "--keep"):
+        elif x in ("--dry-run", "--yes", "--prune", "--keep", "--allow-binary"):
             a[{"--dry-run": "dry"}.get(x, x[2:])] = True
         else:
             return None
@@ -143,6 +143,14 @@ def publish(a, tmp):
     for l in changed[:30]:
         print("   ", l)
     print(run(["git", "diff", "--cached", "--stat"], cwd=dst).stdout.strip().splitlines()[-1])
+    # 二进制文件（.pyc 等）文本扫描看不到里面的内容，默认不让新增或修改；删除不受影响
+    binaries = [l.split("\t", 2)[2] for l in run(["git", "diff", "--cached", "--numstat", "--diff-filter=AMR"], cwd=dst).stdout.splitlines()
+                if l.startswith("-\t-\t")]
+    if binaries and not a["allow-binary"]:
+        say("要发布的改动里有二进制文件，内容无法扫描，不发布（确认安全后加 --allow-binary）：")
+        for b in binaries[:8]:
+            print("   ", b)
+        return False
     hits = [l for l in run(["git", "diff", "--cached"], cwd=dst).stdout.splitlines() if SCAN.search(l)]
     if hits:
         say("新增内容里扫到疑似本机路径 / 密钥 / cookie，不发布：")
