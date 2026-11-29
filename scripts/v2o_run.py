@@ -51,6 +51,7 @@ REPAIR_PROMPT = """工作目录 {W} 里的 note.md 和 canvas_spec.json 是另�
 
 FETCH_WHY = {("video", 3): "无字幕或字幕不完整(详情见 v2o log；B 站可运行 agent-reach login bilibili 扫码后重试)",
              ("video", 4): "下载失败(可设 V2O_COOKIES_BROWSER；B 站可运行 agent-reach login bilibili)",
+             ("video", 5): "cookie 过期或站点要求登录(重新导出 V2O_COOKIES_FILE，或 agent-reach login bilibili 扫码)",
              ("repo", 2): "不是有效的 GitHub 仓库链接", ("repo", 4): "克隆失败(私有仓库或网络问题)"}
 
 

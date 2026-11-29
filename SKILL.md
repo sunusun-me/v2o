@@ -28,7 +28,8 @@ W=$(python3 $SKILL/scripts/v2o_fetch.py "<URL>" --focus "<用户关心的角度�
 ```
 最后一行输出是工作目录 `~/.cache/v2o/<站点-id>/`。命中缓存就不会重下。
 字幕来源按顺序降级：yt-dlp 字幕 → Agent Reach（仅 B 站）→ 本地 ASR（mlx_whisper）。每个来源的产出都要过完整性检查（覆盖不到时长的 80%、起点过稀、倒序超过 5% 都算不合格），不合格就换下一个来源；不合格的字幕不会写进缓存。
-退出码 3 = 所有来源都没有合格字幕（stderr 逐个列出原因），4 = 下载失败（提示用户在 `~/.config/v2o/config.sh` 设 `V2O_COOKIES_BROWSER=chrome`；B 站返回 567 是限流，稍后重试或加 `--sleep`）。失败就跳过该链接，继续下一个。
+yt-dlp 遇到 412/429/567 限流时自动指数退避重试（默认最多 3 次，从 20 秒起，带抖动；`V2O_FETCH_RETRIES`、`V2O_FETCH_BACKOFF` 可调）。本地 ASR 按 10 分钟分块转写（`V2O_ASR_CHUNK`），每块的结果存进 `$W/asr_chunks/`，中途失败或被中断后重跑，只转写还没完成的块；已下载的 `audio.m4a` 会直接复用。
+退出码 3 = 所有来源都没有合格字幕（stderr 逐个列出原因）；4 = 下载失败（提示用户在 `~/.config/v2o/config.sh` 设 `V2O_COOKIES_BROWSER=chrome`）；5 = cookie 问题（B 站 SESSDATA 已过期，或站点要求登录 / 验证不是机器人），记为 `fetch_cookie`，提示用户重新导出 `V2O_COOKIES_FILE` 或运行 `agent-reach login bilibili`。cookie 过期本身不会拦下抓取，因为公开视频不登录也能抓；只有最终失败时才归到 cookie。失败就跳过该链接，继续下一个。
 
 ## 1.1 下载失败回退（通用）
 若 `v2o_fetch.py` 退出码 3/4，或 `yt-dlp` 报 `Unable to extract initial state`：

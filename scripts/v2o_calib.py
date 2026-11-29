@@ -315,4 +315,5 @@ def main():
     print("\n".join(R))
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """v2o_fetch 的单元测试：字幕完整性闸门、Agent Reach 字段漂移、srt 解析与 transcript 生成。
 运行: python3 tests/test_fetch.py"""
-import os, sys, tempfile, unittest
+import os, shutil, subprocess, sys, tempfile, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
@@ -96,6 +96,107 @@ class PickSource(unittest.TestCase):  # 第三轮评审 #5：字幕不合格时�
 
     def test_nothing_available(self):
         self.assertIn("没有字幕", F.pick_source([("asr", "auto", lambda: None)], 600)[3])
+
+
+class FakeRun:
+    def __init__(self, results):
+        self.results, self.calls = list(results), 0
+
+    def __call__(self, cmd, **kw):
+        self.calls += 1
+        rc, err = self.results[min(self.calls, len(self.results)) - 1]
+        return subprocess.CompletedProcess(cmd, rc, stdout="out", stderr=err)
+
+
+class YtdlpRetry(unittest.TestCase):  # 第四轮评审 #7：412/567 限流退避、cookie 问题单独归类
+    def setUp(self):
+        self._run, self._env = F.subprocess.run, dict(os.environ)
+        os.environ.update(V2O_FETCH_BACKOFF="0", V2O_FETCH_RETRIES="3")
+        F.COOKIE_BAD.clear()
+
+    def tearDown(self):
+        F.subprocess.run = self._run
+        os.environ.clear(); os.environ.update(self._env)
+        F.COOKIE_BAD.clear()
+
+    def test_rate_limit_retried_then_ok(self):
+        F.subprocess.run = fake = FakeRun([(1, "ERROR: HTTP Error 567: Unknown"), (1, "HTTP Error 412"), (0, "")])
+        self.assertEqual(F.ytdlp(["x"]).returncode, 0)
+        self.assertEqual(fake.calls, 3)
+
+    def test_persistent_rate_limit_gives_up(self):
+        F.subprocess.run = fake = FakeRun([(1, "HTTP Error 567")])
+        self.assertEqual(F.ytdlp(["x"], check=False).returncode, 1)
+        self.assertEqual(fake.calls, 4)  # 1 次 + 3 次重试
+
+    def test_other_error_not_retried(self):
+        F.subprocess.run = fake = FakeRun([(1, "ERROR: Unsupported URL")])
+        with self.assertRaises(SystemExit) as e:
+            F.ytdlp(["x"])
+        self.assertEqual((e.exception.code, fake.calls), (4, 1))
+
+    def test_cookie_error_exits_5(self):
+        F.subprocess.run = FakeRun([(1, "ERROR: Sign in to confirm you're not a bot. Use --cookies")])
+        with self.assertRaises(SystemExit) as e:
+            F.ytdlp(["x"])
+        self.assertEqual(e.exception.code, 5)
+
+    def cookie_file(self, exp):
+        p = os.path.join(tempfile.mkdtemp(), "c.txt")
+        open(p, "w").write(f".bilibili.com\tTRUE\t/\tFALSE\t{exp}\tSESSDATA\tabc\n")
+        os.environ["V2O_COOKIES_FILE"] = p
+
+    def test_expired_bili_cookie_detected(self):
+        self.cookie_file(int(time.time()) - 86400)
+        self.assertIn("已于", F.bili_cookie_expired())
+        self.cookie_file(int(time.time()) + 86400 * 30)
+        self.assertIsNone(F.bili_cookie_expired())
+
+    def test_die_maps_to_5_only_with_cookie_problem(self):
+        with self.assertRaises(SystemExit) as e:
+            F.die(3)
+        self.assertEqual(e.exception.code, 3)
+        F.COOKIE_BAD.append("过期")
+        with self.assertRaises(SystemExit) as e:
+            F.die(3)
+        self.assertEqual(e.exception.code, 5)
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "需要 ffmpeg")
+class ChunkedAsr(unittest.TestCase):  # 第四轮评审 #7：长音频分块转写，每块落盘，失败后只重跑缺的块
+    def setUp(self):
+        self.W = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.W, True)
+        self.audio = f"{self.W}/audio.m4a"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=25",
+                        "-c:a", "aac", self.audio], check=True)
+        self.calls = []
+
+    def fake(self, fail_at=None):
+        def run_chunk(src, outdir, base):
+            i = int(base[-3:])
+            self.calls.append(i)
+            if i == fail_at:
+                raise subprocess.CalledProcessError(1, "mlx_whisper")
+            self.assertTrue(os.path.exists(src))
+            open(base + ".srt", "w").write(f"1\n00:00:01,000 --> 00:00:03,000\n第{i}块\n")
+        return run_chunk
+
+    def test_offsets_and_resume(self):
+        with self.assertRaises(subprocess.CalledProcessError):  # 第 3 块失败：前两块已落盘
+            F.transcribe_chunks(self.audio, self.W, self.fake(fail_at=2), chunk=10)
+        self.assertEqual(self.calls, [0, 1, 2])
+        self.calls.clear()
+        out = F.transcribe_chunks(self.audio, self.W, self.fake(), chunk=10)
+        self.assertEqual(self.calls, [2])  # 只重跑缺的那块
+        self.assertEqual([(t, x) for t, x in F.parse_srt(out)], [(1, ["第0块"]), (11, ["第1块"]), (21, ["第2块"])])
+        self.assertFalse([f for f in os.listdir(f"{self.W}/asr_chunks") if f.endswith(".m4a")])  # 块音频转完即删
+
+    def test_short_audio_single_chunk_uses_original(self):
+        out = F.transcribe_chunks(self.audio, self.W, self.fake(), chunk=600)
+        self.assertEqual(self.calls, [0])
+        self.assertEqual(F.parse_srt(out), [(1, ["第0块"])])
+        self.assertTrue(os.path.exists(self.audio))
 
 
 class Transcript(unittest.TestCase):

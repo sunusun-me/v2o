@@ -8,7 +8,7 @@
 B 站备用来源：yt-dlp 取不到元数据或字幕时，改用 Agent Reach 自带的 bili-cli（沿用它的登录态，
 需先运行一次 `agent-reach login bilibili` 扫码）。顺序：yt-dlp 字幕 → Agent Reach 字幕 → 本地 ASR。
 """
-import argparse, glob, html, json, os, re, shutil, subprocess, sys, urllib.parse
+import argparse, glob, html, json, os, random, re, shutil, subprocess, sys, time, urllib.parse
 from datetime import date
 
 from v2o_dedupe import cookie_args
@@ -25,13 +25,55 @@ def log(*a):
     print("[v2o-fetch]", *a, file=sys.stderr)
 
 
+TRANSIENT = re.compile(r"HTTP Error (412|429|567)|Too Many Requests|rate.?limit", re.I)
+COOKIE_ERR = re.compile(r"Sign in to confirm|cookies? (?:are|is) (?:no longer valid|expired|invalid)|"
+                        r"account cookies|login required|需要登录|登录后", re.I)
+COOKIE_BAD = []  # 本次抓取中发现的 cookie 问题（过期 / 站点要求登录）；最终失败时据此报退出码 5
+
+
+def die(code, *msg):
+    """抓取失败退出：若发现过 cookie 问题，把 3（无字幕）/ 4（下载失败）改报 5，原因码记 fetch_cookie。"""
+    if msg:
+        log(*msg)
+    if code in (3, 4) and COOKIE_BAD:
+        log("cookie 问题：", "；".join(COOKIE_BAD), "——重新导出 cookies.txt 或运行 agent-reach login bilibili 后重试")
+        code = 5
+    sys.exit(code)
+
+
 def ytdlp(args, check=True):
+    """调 yt-dlp。遇到 412/429/567 限流按指数退避（带抖动）重试，最多 FETCH_RETRIES 次（第四轮评审 #7）。"""
     cmd = ["yt-dlp", "--no-warnings", "--no-playlist"] + cookie_args()
-    r = subprocess.run(cmd + args, capture_output=True, text=True)
+    retries = int(os.environ.get("V2O_FETCH_RETRIES", "3"))
+    base = float(os.environ.get("V2O_FETCH_BACKOFF", "20"))
+    for i in range(retries + 1):
+        r = subprocess.run(cmd + args, capture_output=True, text=True)
+        if r.returncode == 0 or not TRANSIENT.search(r.stderr or "") or i == retries:
+            break
+        wait = base * 2 ** i * random.uniform(0.8, 1.2)
+        log(f"站点限流（{TRANSIENT.search(r.stderr)[0]}），{wait:.0f} 秒后第 {i + 1} 次重试")
+        time.sleep(wait)
+    if r.returncode != 0 and COOKIE_ERR.search(r.stderr or ""):
+        COOKIE_BAD.append("站点要求登录或 cookie 无效")
     if check and r.returncode != 0:
-        log(r.stderr.strip()[-800:])
-        sys.exit(4)
+        die(4, r.stderr.strip()[-800:])
     return r
+
+
+def bili_cookie_expired():
+    """V2O_COOKIES_FILE 里 B 站 SESSDATA 的过期时间已过 → 返回说明，否则 None（没有文件或没有该 cookie 也返回 None）。"""
+    p = os.path.expanduser(os.environ.get("V2O_COOKIES_FILE") or "~/.config/v2o/cookies.txt")
+    try:
+        for line in open(p, encoding="utf-8", errors="ignore"):
+            t = line.rstrip("\n").split("\t")
+            if len(t) >= 7 and "bilibili.com" in t[0] and t[5] == "SESSDATA":
+                exp = int(t[4] or 0)
+                if 0 < exp < time.time():
+                    return f"B 站 SESSDATA 已于 {time.strftime('%Y-%m-%d', time.localtime(exp))} 过期（{p}）"
+                return None
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 def pick_lang(meta):
@@ -135,7 +177,6 @@ def cookie_credential():
         return None
     if not cred["sessdata"]:
         return None
-    import time
     cred["saved_at"] = time.time()  # 不带 saved_at 会被 bili-cli 当作过期，转去读本机浏览器 cookie
     return cred
 
@@ -293,20 +334,68 @@ def local_id(url):
     return None
 
 
+def audio_duration(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path],
+                       capture_output=True, text=True)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def srt_ts(sec):
+    return f"{int(sec // 3600):02d}:{int(sec % 3600 // 60):02d}:{int(sec % 60):02d},000"
+
+
+def transcribe_chunks(audio, work, run_chunk, chunk=600):
+    """把音频按 chunk 秒切块逐块转写，每块的 srt 落盘做检查点：中途失败或被杀，重跑只转写缺的块（第四轮评审 #7）。
+    run_chunk(块音频, 输出目录) 负责转写一块并在输出目录写出同名 .srt。返回合并后的 audio.srt 路径。"""
+    dur = audio_duration(audio)
+    d = f"{work}/asr_chunks"
+    os.makedirs(d, exist_ok=True)
+    n = max(1, -(-int(dur) // chunk)) if dur > chunk * 1.2 else 1
+    merged = []
+    for i in range(n):
+        base = f"{d}/chunk-{i:03d}"
+        if not (os.path.exists(base + ".srt") and os.path.getsize(base + ".srt")):
+            if n == 1:
+                src = audio
+            else:
+                src = base + ".m4a"
+                if not os.path.exists(src):
+                    subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(i * chunk), "-t", str(chunk),
+                                    "-i", audio, "-c", "copy", src + ".tmp.m4a"], check=True)
+                    os.replace(src + ".tmp.m4a", src)
+            log(f"转写第 {i + 1}/{n} 块")
+            run_chunk(src, d, base)
+            os.remove(src) if src != audio and os.path.exists(src) else None
+        for t, lines in parse_srt(base + ".srt"):
+            merged.append((t + i * chunk, lines))
+    out = f"{work}/audio.srt"
+    with open(out + ".tmp", "w", encoding="utf-8") as f:
+        for k, (t, lines) in enumerate(merged):
+            end = merged[k + 1][0] if k + 1 < len(merged) else t + 2
+            f.write(f"{k + 1}\n{srt_ts(t)} --> {srt_ts(max(end, t + 1))}\n" + "\n".join(lines) + "\n\n")
+    os.replace(out + ".tmp", out)
+    return out
+
+
 def transcribe_audio(url, work):
     exe = shutil.which("mlx_whisper")
-    if not exe:
+    if not exe or not shutil.which("ffmpeg"):
         return None
-    log("无字幕，下载音频用 mlx_whisper 本机转写（较慢）…")
-    ytdlp(["-x", "--audio-format", "m4a", "-o", f"{work}/audio.%(ext)s", url])
+    log("无字幕，下载音频用 mlx_whisper 本机转写（较慢，按 10 分钟分块，可断点续转）…")
+    if not os.path.exists(f"{work}/audio.m4a"):  # 已下好的音频直接复用；yt-dlp 自己会续传 .part
+        ytdlp(["-x", "--audio-format", "m4a", "-o", f"{work}/audio.%(ext)s", url])
     model = os.environ.get("V2O_WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
-    # 关闭上文依赖并过滤静音幻听，否则可能用重复的幻听文本吞掉片尾内容
-    subprocess.run([exe, f"{work}/audio.m4a", "--model", model,
-                    "--condition-on-previous-text", "False",
-                    "--word-timestamps", "True",
-                    "--hallucination-silence-threshold", "2",
-                    "--output-format", "srt", "--output-dir", work], check=True)
-    return f"{work}/audio.srt"
+
+    def run_chunk(src, outdir, base):
+        # 关闭上文依赖并过滤静音幻听，否则可能用重复的幻听文本吞掉片尾内容
+        subprocess.run([exe, src, "--model", model, "--condition-on-previous-text", "False",
+                        "--word-timestamps", "True", "--hallucination-silence-threshold", "2",
+                        "--output-format", "srt", "--output-dir", outdir, "--output-name", os.path.basename(base)],
+                       check=True)
+    return transcribe_chunks(f"{work}/audio.m4a", work, run_chunk, int(os.environ.get("V2O_ASR_CHUNK", "600")))
 
 
 def main():
@@ -326,6 +415,10 @@ def main():
     meta_p = f"{work}/meta.json"
     bm = re.match(r"bilibili-(BV\w{10})$", vid)  # 分 P 视频不走备用来源（bili-cli 只取第一 P 字幕）
     bvid = bm[1] if bm else None
+    exp = bvid and bili_cookie_expired()
+    if exp:  # 不拦：公开视频不登录也能抓；只在最终失败时把原因归到 cookie
+        log("提醒：" + exp + "，B 站字幕可能取不到")
+        COOKIE_BAD.append(exp)
 
     if a.refresh or not os.path.exists(f"{work}/transcript.md"):
         if a.refresh or not os.path.exists(meta_p) or os.path.getsize(meta_p) == 0:
@@ -337,7 +430,7 @@ def main():
                 log(r.stderr.strip()[-400:])
                 m = bvid and ar_bili_meta(bvid, a.url)
                 if not m:
-                    sys.exit(4)  # 不留空缓存
+                    die(4)  # 不留空缓存
                 raw = json.dumps(m, ensure_ascii=False)
             open(meta_p, "w").write(raw)
         meta = json.load(open(meta_p))
@@ -351,7 +444,7 @@ def main():
         srcs.append(("asr", "auto", lambda: transcribe_audio(a.url, work)))
         lines, kind, lang, why = pick_source(srcs, dur)
         if lines is None:  # 不写 transcript.md，下次重跑会重新抓取，不会把残缺字幕留在缓存里
-            log(why); sys.exit(3)
+            die(3, why)
         open(f"{work}/transcript.md", "w", encoding="utf-8").write(
             build_transcript(lines, meta.get("chapters"), meta.get("duration")))
         sub_info = {"lang": lang, "kind": kind}
