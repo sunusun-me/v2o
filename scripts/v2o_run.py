@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import v2o_runs as runs  # noqa: E402
+import v2o_gateway as gateway  # noqa: E402
 
 E = os.environ
 SKILL = E.get("SKILL") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -180,6 +181,11 @@ def process(url, focus="", origin=""):
         stage("dedupe", rc, t0)
         if out.strip():
             return dup_result(out)
+    engine = E.get("V2O_ENGINE", "hy4")
+    if (kind == "video" and engine != "claude" and E.get("V2O_GATEWAY_DOWN", "pause") != "claude"
+            and not gateway.alive()):  # 抓取前先查：网关不在时不白下载字幕，整批直接暂停
+        return pause(f"网关不可用（{gateway.root()} 连不上），已暂停，没有抓取；{gateway.START_HINT}后重跑，"
+                     "或设 V2O_GATEWAY_DOWN=claude 改用 Claude", "gateway_down")
     refresh = ["--refresh"] if E.get("V2O_REFRESH") else []
     t0 = time.time()
     rc, out = run(["python3", f"{SKILL}/scripts/{fetch}", url, "--focus", focus, *refresh], env=env)
@@ -197,7 +203,6 @@ def process(url, focus="", origin=""):
             os.rename(f"{W}/out", f"{W}/out.prev")
         os.makedirs(f"{W}/out/modules", exist_ok=True)
 
-    engine = E.get("V2O_ENGINE", "hy4")
     if kind == "video" and engine != "claude":
         say(f"  引擎：{engine}（{LLM_MODEL}）")
         tty = "/dev/tty" if sys.stderr.isatty() else ""
@@ -211,7 +216,7 @@ def process(url, focus="", origin=""):
         if lrc == 70:  # 内部错误：不是模型没出稿，回退 Claude 解决不了
             return pause(f"v2o 内部错误（详情见 {LOG} 末尾），已暂停", "internal")
         if lrc == 6 and E.get("V2O_GATEWAY_DOWN", "pause") != "claude":
-            return pause(f"网关不可用（{E.get('V2O_LLM_BASE', 'http://127.0.0.1:3002/v1')}），已暂停；启动网关后重跑，或设 V2O_GATEWAY_DOWN=claude 改用 Claude", "gateway_down")
+            return pause(f"网关不可用（{E.get('V2O_LLM_BASE', 'http://127.0.0.1:3002/v1')}），已暂停；{gateway.START_HINT}后重跑，或设 V2O_GATEWAY_DOWN=claude 改用 Claude", "gateway_down")
         rejected = lrc == 8
         if rejected:  # 只是这一条被网关拒绝（过长 / 审核）：不暂停整批，让 Claude 重写；失败也只记本条
             say(f"  {engine} 拒绝这一条（字幕过长或内容审核，详情见 {W}/llm_log.json）")

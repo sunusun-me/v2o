@@ -17,6 +17,7 @@ v2o log [-f]                # 看日志
 v2o stats [--days N]        # 运行统计：原因码、成功路径、各阶段耗时、质量漂移
 v2o canary [report]         # 3 条固定视频重跑 hy4，和历史比，发现模型被悄悄换掉
 v2o fetch '<URL>'           # 只抓取，不调模型（调试用）
+v2o gateway [start]         # 看 hy4 网关是否在线；start 用 detached-run 拉起（在 Terminal.app 里运行）
 v2o schedule on|off         # 每日定时处理收件箱
 ```
 
@@ -35,6 +36,7 @@ v2o schedule on|off         # 每日定时处理收件箱
      → 仍失败：Claude sonnet 修稿 → Claude opus 重写
 ```
 
+- **网关预检**：处理视频和跑 canary 前先连一次网关，连不上就直接报错暂停，不白抓字幕；`v2o gateway start` 拉起网关。
 - **失败分流**：网关不可用、配置错误、内部错误时整批暂停，不调 Claude；单条视频被网关拒绝时只影响这一条。
 - **Claude 兜底的权限**：`--restricted`，文件工具只限工作目录，Bash 只放行 finalize，剔除密钥环境变量。用真实 Claude 测过，越界读写和执行代码的尝试全部被拒，见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 - **运行记录**：每条链接的终态写进 `~/.cache/v2o/runs.jsonl`，`v2o stats` 汇总。
@@ -49,6 +51,7 @@ python3 tests/test_fetch.py     # 字幕完整性检查、来源降级、Agent R
 python3 tests/test_runs.py      # 运行记录与统计
 python3 tests/test_run.py       # 传给 Claude 的环境变量
 python3 tests/test_canary.py    # canary 判定
+python3 tests/test_gateway.py   # 网关存活判定、canary 离线时不跑
 ```
 
 以上测试都不联网、不花额度。另有：

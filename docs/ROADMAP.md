@@ -11,7 +11,7 @@
 | 第三轮 | 单条被拒不卡收件箱、Claude `--restricted` 并经真实 Claude 金丝雀验证、字幕来源降级、runs.jsonl 与 `v2o stats`、定标留出验证、知识点字数下限、知识点块切分去重、叙事类标题修复 | L2 注入成功率统计（权限层已拦住）；第二轮修订（拒绝 26/27 是「没有改善」）；多模型轮换；其余重构 |
 | 第四轮 | 云凭证不再传给 Claude、`gateway_reject` 原因码、同一条被拒后只重写 1 次；漂移按时长分桶比密度；`v2o canary`；`V2O_LLM_CTX` 默认 520000；抓取限流退避、`fetch_cookie`、ASR 分块断点续转 | 字幕特征判叙事类（样本混杂）；块级锚点下限（第三轮已测 AUC 0.63）；块间近重复（现有近似重复检查已能拦）；剩余重构；长视频分段 |
 
-当前：112 个测试（ladder 29、lint 33、guard 13、fetch 20、runs 8、run 3、canary 6）全部通过。第五轮评审包已准备好（`docs/REVIEW.md` 第 5 节列出 7 个自查优化点），见文末「第五轮准备」。
+当前：129 个测试（ladder 31、lint 33、guard 13、fetch 20、runs 8、run 3、canary 6、gateway 6）全部通过。第五轮评审包已准备好（`docs/REVIEW.md` 第 5 节列出 7 个自查优化点），见文末「第五轮准备」。
 
 ---
 
@@ -302,7 +302,7 @@
 
 # 第五轮准备（2026-11-29）
 
-把 `docs/REVIEW.md` 改成第五轮评审包。外部评审前，先在本机自查一遍，找到的问题写进评审包第 5 节，请评审判定优先级。本节只记证据，这些问题都还**没动代码**。
+把 `docs/REVIEW.md` 改成第五轮评审包。外部评审前，先在本机自查一遍，找到的问题写进评审包第 5 节，请评审判定优先级。本节记录自查证据；其中网关一项经用户同意已先做（见下文「网关预检」），其余还没动代码。
 
 ## 自查证据
 
@@ -317,8 +317,17 @@
 | 自查点 | 我们的初步看法 | 状态 |
 |---|---|---|
 | 失败时记 yt-dlp stderr 分类 | 改动小、风险低，能直接解释 35% 的失败 | 待评审 |
-| 网关健康检查 + `v2o status` 显示网关 | 不涉及系统配置，先做这个，launchd 保活后议 | 待评审 |
+| 网关健康检查 + `v2o status` 显示网关 | 不涉及系统配置；用 detached-run 拉起，不用 launchd | ✅ 已做 |
 | 退出码常量模块 | 有了具体歧义作证据，可以和上一条一起做 | 待评审 |
 | canary 条数与统计量 | 等评审给出统计力估算 | 待评审 |
 | 漂移判定与多模型轮换 | 仍卡在真实数据不足 | 等数据 |
+
+## 网关预检（2026-11-29，用户同意后先做）
+
+- 起因：hy4 网关（new-api，`~/Documents/Project/new-api`）11-29 20:23:30 收到 SIGTERM 正常退出（日志 `logs/oneapi-20261129133019.log` 末尾 `received signal: terminated`），之后一直没人发现。原有逻辑要抓完字幕、调 hy4 失败后才暂停。另外，网关仓库里的 `start.sh` 会 `cd /Users/…/Documents/new-api`，这个目录已经不存在。
+- 新增 `scripts/v2o_gateway.py`：`alive()` 只看能不能连上（GET `/api/status`，有任何 HTTP 响应都算在线）；`status` 在线退出 0、离线退出 6；`start` 用 detached-run 以 `env PORT=3002 ./new-api` 拉起（new-api 默认端口是 3000，`main.go` 读 `PORT` 环境变量），最多等 30 秒。
+- `v2o_run.process()`：视频链接在查重之后、抓取之前预检，离线就记 `gateway_down`，不抓取；`V2O_GATEWAY_DOWN=claude` 时跳过。`v2o_canary run` 先预检，离线退出 6。`v2o status` 多一行网关状态；新增 `v2o gateway [start]`。
+- 测试：ladder 29 → 31（网关不通时阶段只有 dedupe、提示含 `v2o gateway start`；收件箱两条都留着且不记失败；`V2O_GATEWAY_DOWN=claude` 照旧抓取）；新增 `tests/test_gateway.py` 6 个（200/401/404/500 都算在线、拒绝连接算离线、status 退出码、在线时 start 不动、canary 离线退出 6）。全部 129 个通过。
+- 真实环境（网关停着）：`bin/v2o gateway` 打印离线并退出 6；`bin/v2o canary` 用时 0.06 秒，退出 6，没有跑评测；`bin/v2o status` 显示网关离线。
+- UNVERIFIED：`v2o gateway start` 还没真实拉起过。要在 Terminal.app 里运行才能比 Claude 会话活得久，留给用户运行。
 

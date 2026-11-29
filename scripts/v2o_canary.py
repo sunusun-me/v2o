@@ -116,6 +116,11 @@ def report(hist):
 def main():
     a = sys.argv[1:] or ["report"]
     if a[0] == "run":
+        sys.path.insert(0, HERE)
+        import v2o_gateway as gateway
+        if not gateway.alive():  # 先查网关：不在就别跑 bench，也不写历史
+            print(f"网关不可用（{gateway.root()} 连不上），canary 没有运行；{gateway.START_HINT}后重跑", file=sys.stderr)
+            sys.exit(6)
         n = int(a[a.index("--runs") + 1]) if "--runs" in a else 1
         for i in range(n):
             out = f"{CACHE}/canary/{time.strftime('%Y%m%d-%H%M%S')}"

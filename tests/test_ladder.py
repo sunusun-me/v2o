@@ -202,6 +202,25 @@ class Ladder(unittest.TestCase):
         self.assertEqual(claude, [])
         self.assertIn("网关不可用", p.stdout + p.stderr)
         self.assertEqual(self.runs()[0]["code"], "gateway_down")
+        self.assertEqual([x["stage"] for x in self.runs()[0]["stages"]], ["dedupe"])  # 抓取前就停，不白下载
+        self.assertIn("没有抓取", p.stdout + p.stderr)
+        self.assertIn("v2o gateway start", p.stdout + p.stderr)
+
+    def test_gateway_down_inbox_keeps_all_items(self):
+        def prep(home):
+            with open(f"{home}/videos.md", "w") as f:
+                f.write(f"# 收件箱\n\n- {URL}\n- https://www.youtube.com/watch?v=TESTVID0002\n\n## 已处理\n")
+        p, claude, notes = self.run_v2o(free_port(), prep=prep, args=["inbox"])
+        self.assertEqual(claude, [])
+        self.assertEqual(len(self.runs()), 1)  # 第一条就暂停，后面的不再尝试
+        inbox = open(f"{self.home}/videos.md").read()
+        self.assertIn(URL, inbox.split("## 已处理")[0])
+        self.assertIn("TESTVID0002", inbox.split("## 已处理")[0])
+        self.assertNotIn("失败", inbox)  # 暂停不记失败次数
+
+    def test_gateway_down_claude_mode_still_fetches(self):  # V2O_GATEWAY_DOWN=claude：不做预检，照旧回退
+        p, claude, notes = self.run_v2o(free_port(), extra_env={"V2O_GATEWAY_DOWN": "claude"})
+        self.assertIn("fetch", [x["stage"] for x in self.runs()[0]["stages"]])
 
     def test_bad_draft_goes_sonnet_then_opus(self):
         gw, p, claude, notes = self.scenario(["bad"])  # 起草 + 2 轮修错都给坏稿

@@ -61,7 +61,7 @@
 | 叙事类标题 | 修改前生意类 14/22、课程类 3/22 被误写成「叙事拆解」；修改后都是 0 |
 | 端到端 | 22 分–3.5 小时的中英文视频，经真实网关每条 35–85 秒 |
 
-测试 112 个，全部通过（2026-11-29 实跑）：`test_ladder.py` 29（假网关 SSE + 假 claude 跑真 `bin/v2o`）、`test_lint.py` 33、`test_guard.py` 13、`test_fetch.py` 20、`test_runs.py` 8、`test_run.py` 3、`test_canary.py` 6。
+测试 129 个，全部通过（2026-11-29 实跑）：`test_ladder.py` 31（假网关 SSE + 假 claude 跑真 `bin/v2o`）、`test_lint.py` 33、`test_guard.py` 13、`test_fetch.py` 20、`test_runs.py` 8、`test_run.py` 3、`test_canary.py` 6、`test_gateway.py` 6。
 
 ## 4. 前四轮建议的处理（不必再提）
 
@@ -86,7 +86,7 @@
 
 1. **真实使用数据几乎没有**：`runs.jsonl` 72 条里实跑只有 2 条，其余 70 条是回灌的历史缓存。漂移告警每桶要 20 条实跑，现在每桶 1 条；第三轮 #8（多模型轮换）一直卡在这里。问：在数据攒够之前，有没有更省数据的判定方式（比如配对比较、序贯检验）？还是就该等？
 2. **抓取失败原因没有留证**：失败 25 条中，`fetch_download` 10 条有 9 条是 YouTube（另 1 条是 GitHub 仓库）；B 站的失败全是 `fetch_asr`（6）和 `fetch_no_subs`（6）。但这些缓存目录都是空的，`runs.jsonl` 只记了 yt-dlp 版本（全是 2026.10.26），**没有 stderr 摘要**，所以说不清 YouTube 失败是限流、要登录、机器人验证还是 yt-dlp 过旧。我们打算在失败时把 yt-dlp stderr 的最后几行归类后写进记录（只记分类和截断后的关键行，不记 cookie）。问：怎么归类？要不要在 yt-dlp 落后上游超过 N 天时提示升级？
-3. **网关可用性没人盯**：hy4 网关不会自动启动，11-28 停过一次没人发现，11-29 自查时又是停的（探测返回 000）。`v2o` 遇到网关不可用会整批暂停、不调 Claude，所以不会花钱，但收件箱会悄悄积压。launchd 作业在本机拿不到「文稿」目录权限，不能直接用来拉起。问：处理前做一次健康检查并明确报错，加上 `v2o status` 显示网关状态，够不够？还是该有别的保活方式？
+3. **网关可用性没人盯**：hy4 网关不会自动启动，11-28 停过一次没人发现，11-29 自查时又是停的（探测返回 000）。`v2o` 遇到网关不可用会整批暂停、不调 Claude，所以不会花钱，但收件箱会悄悄积压。launchd 作业在本机拿不到「文稿」目录权限，不能直接用来拉起。**已先做**：抓取前和 canary 前预检网关，离线直接暂停并提示；`v2o status` 显示网关状态；`v2o gateway start` 用 detached-run 拉起网关。问：这样够不够？还有没有更好的保活方式（不能用 launchd）？
 4. **退出码有歧义**：`v2o_fetch.py` 的 5 是 cookie 问题，`v2o_finalize.py` 的 5 是重复跳过；两者在不同阶段，靠调用方区分。12 个文件里约 40 处直接写死退出码。这是第四轮 #10「退出码常量模块」的具体证据。问：现在值得做吗？做的话，跨 bash 和 Python 怎么共享常量最省事？
 5. **长视频分段（第四轮 #10 暂缓）**：要做的话需要一个对比实验。问：用哪些指标判断「分段后不变差」？在缓存里最长 3.5 小时的情况下，有必要吗？
 6. **深度指标（上一轮遗留）**：现在只能拦住「每条只剩一句」，字数能灌水刷上去。有没有不调模型、又不容易被刷的指标？
@@ -110,10 +110,11 @@ scripts/
   v2o_finalize.py         硬校验 + Canvas 布局 + 写入 vault
   v2o_runs.py             运行记录：record / stats / 漂移 / backfill / revise 被拒原因统计
   v2o_canary.py           固定视频重跑 hy4，按批次和历史比较
+  v2o_gateway.py          网关存活检查（抓取前、canary 前预检）与 detached-run 拉起
   v2o_bench.py            hy4 回归评测；v2o_calib.py 质检门槛验证；v2o_ui.py 终端进度
   v2o_dedupe.py / v2o_inbox.py / v2o_series.py / r2o_fetch.py / r2o_finalize.py
 references/prompt-llm.md  hy4 用的任务说明（写作规则改这份）
 references/playbook-agent.md  Claude 兜底的作业手册
-tests/                    test_ladder / test_lint / test_guard / test_fetch / test_runs / test_run / test_canary
+tests/                    test_ladder / test_lint / test_guard / test_fetch / test_runs / test_run / test_canary / test_gateway
                           canary_claude（付费，手动）/ fixture/
 ```
