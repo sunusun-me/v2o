@@ -223,7 +223,7 @@ open(p,"w",encoding="utf-8").write(t)' "$V2O_INBOX" && echo "已加入收件箱�
           schedule; python3 "$SKILL/scripts/v2o_gateway.py" status
           python3 "$SKILL/scripts/v2o_runs.py" last "$V2O_CACHE/runs.jsonl"; echo "--- 最近日志 ---"; tail -n 15 "$LOG" 2>/dev/null ;;
   skip)   shift; python3 "$SKILL/scripts/v2o_inbox.py" skip "$V2O_INBOX" "$@" ;;
-  publish) shift; python3 "$SKILL/scripts/v2o_publish.py" "$@" ;;
+  publish|-p) shift; python3 "$SKILL/scripts/v2o_publish.py" "$@" ;;
   log)    shift; show_log "${1:-}" ;;
   stats)  shift; python3 "$SKILL/scripts/v2o_runs.py" stats "$V2O_CACHE/runs.jsonl" "$@" ;;
   canary) shift; case "${1:-run}" in report|rebase) python3 "$SKILL/scripts/v2o_canary.py" "$@";; run) shift; python3 "$SKILL/scripts/v2o_canary.py" run "$@";; *) python3 "$SKILL/scripts/v2o_canary.py" run "$@";; esac ;;
