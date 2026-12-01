@@ -84,6 +84,14 @@ class Result:
 TRACE = {"stages": [], "W": "", "kind": ""}  # 本次处理的阶段轨迹，main() 结束时写进 runs.jsonl
 
 
+
+def llm_model_used(W):
+    """v2o_llm 实际用到的模型（模型链自动切换后可能不是第一个）。"""
+    try:
+        return json.load(open(f"{W}/llm_log.json", encoding="utf-8")).get("model") or LLM_MODEL
+    except (OSError, ValueError):
+        return LLM_MODEL
+
 def stage(name, rc, t0):
     TRACE["stages"].append({"stage": name, "rc": rc, "s": round(time.time() - t0, 1)})
 
@@ -235,7 +243,7 @@ def process(url, focus="", origin=""):
         os.makedirs(f"{W}/out/modules", exist_ok=True)
 
     if kind == "video" and engine != "claude":
-        say(f"  引擎：{engine}（{LLM_MODEL}）")
+        say(f"  引擎：{engine}（{E.get('V2O_LLM_MODEL') or E.get('V2O_LLM_MODELS') or LLM_MODEL}）")
         tty = "/dev/tty" if sys.stderr.isatty() else ""
         t0 = time.time()
         lrc, _ = run([E.get("V2O_VENV_PY") or "python3", f"{SKILL}/scripts/v2o_llm.py", W], env=dict(E, V2O_TTY=tty))
@@ -243,7 +251,7 @@ def process(url, focus="", origin=""):
         if os.path.exists(f"{W}/duplicate.txt"):
             return dup_result(open(f"{W}/duplicate.txt", encoding="utf-8").read())
         if lrc == 7:  # 配置错误：回退 Claude 也只会每条都烧额度
-            return pause(f"hy4 网关配置错误（缺 key、鉴权失败、模型不存在或参数不认，详情见 {W}/llm_log.json），已暂停；修好 ~/.config/v2o 里的配置后重跑", "config")
+            return pause(f"hy4 网关配置错误（缺 key、鉴权失败，或模型链里的模型都已下架；详情见 {W}/llm_log.json，`v2o models` 看模型状态），已暂停；修好 ~/.config/v2o 里的配置后重跑", "config")
         if lrc == 70:  # 内部错误：不是模型没出稿，回退 Claude 解决不了
             return pause(f"v2o 内部错误（详情见 {LOG} 末尾），已暂停", "internal")
         if lrc == 6 and E.get("V2O_GATEWAY_DOWN", "pause") != "claude":
@@ -268,7 +276,7 @@ def process(url, focus="", origin=""):
             if os.path.exists(f"{W}/duplicate.txt"):
                 return dup_result(open(f"{W}/duplicate.txt", encoding="utf-8").read())
             if os.path.exists(f"{W}/result.json"):
-                return from_result_json(W, engine=f"{LLM_MODEL}+claude-{repair}-修稿", path="hy4+claude_repair")
+                return from_result_json(W, engine=f"{llm_model_used(W)}+claude-{repair}-修稿", path="hy4+claude_repair")
         say(f"  {engine} 未通过（rc={lrc}，详情见 {W}/llm_log.json），回退 Claude 重写（{E.get('V2O_MODEL', 'opus')}）")
         if os.path.exists(f"{W}/result.json"):
             os.remove(f"{W}/result.json")

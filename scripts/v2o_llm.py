@@ -14,7 +14,9 @@
 
 配置（环境变量，可写进 ~/.config/v2o/config.sh）：
   V2O_LLM_BASE      默认 http://127.0.0.1:3002/v1（new-api 网关）
-  V2O_LLM_MODEL     默认 tencent/hy4-flash:free
+  V2O_LLM_MODEL     默认 tencent/hy4-flash:free；设了就固定只用它（评测、canary），不做自动切换
+  V2O_LLM_MODELS    模型链，逗号分隔、按优先级；可写「模型名@上下文token数」。失效的模型自动降到链尾并冷却，
+                    状态记在 V2O_LLM_MODEL_STATE（默认 ~/.config/v2o/models.json）；查看：v2o models
   V2O_LLM_KEY       网关 key；未设时读 V2O_LLM_KEY_FILE（默认 ~/.config/v2o/llm.key），
                     再回退到 VCPToolBox/config.env 的 API_Key
   V2O_LLM_MAX_TOKENS 默认 32000（hy4 有隐藏推理，16000 会截断；正常起草 1.6–2.4 万，
@@ -54,6 +56,109 @@ TOTAL_TIMEOUT = envnum("V2O_LLM_TOTAL_TIMEOUT", "900")  # 单次调用总时限
 RETRY_429 = envnum("V2O_LLM_RETRY_429", "2", int)
 PROMPT = os.environ.get("V2O_LLM_PROMPT", "slim")  # slim=references/prompt-llm.md（默认）；full=SKILL 摘录+作业手册
 REASONING = os.environ.get("V2O_LLM_REASONING", "none")  # A/B（30 次实跑）：none 快 3.4 倍、0 失控、内容量持平
+
+# ── 模型链与自动降级 ──────────────────────────────────────────────
+# V2O_LLM_MODEL 设了：固定只用这一个（评测、canary），不重排。否则按 V2O_LLM_MODELS 的优先级逐个试；
+# 失效的模型不剔除，而是降到链尾并冷却一段时间（链里只有一个模型时，行为和以前完全一样），冷却期过了自动回到原位。
+PINNED = bool(os.environ.get("V2O_LLM_MODEL"))
+CHAIN_SPEC = [MODEL] if PINNED or not os.environ.get("V2O_LLM_MODELS") else \
+    [x.strip() for x in os.environ["V2O_LLM_MODELS"].split(",") if x.strip()]
+MODEL_STATE = os.path.expanduser(os.environ.get("V2O_LLM_MODEL_STATE", "~/.config/v2o/models.json"))
+COOL = {"gone": envnum("V2O_LLM_COOL_GONE", "604800"),        # 下架 / 免费期结束 / 不在套餐：7 天后再回原位
+        "busy": envnum("V2O_LLM_COOL_BUSY", "3600"),          # 限流退避后仍失败、上游 5xx：1 小时
+        "protocol": envnum("V2O_LLM_COOL_PROTOCOL", "86400")}  # 累计多次不按协议输出：1 天
+PROTOCOL_STRIKES = envnum("V2O_LLM_PROTOCOL_STRIKES", "2", int)
+GONE_HINTS = ("free period has ended", "isn't included", "is not included", "unavailable for free",
+              "model not found", "does not exist", "no available channel", "无可用渠道")
+
+
+def spec(x):
+    """「模型名@上下文」→ (模型名, 上下文上限或 None)。"""
+    name, _, lim = x.partition("@")
+    if lim and not lim.isdigit():
+        print(f"v2o_llm: 配置错误 V2O_LLM_MODELS 里的 {x!r}：@ 后面要写数字", file=sys.stderr)
+        sys.exit(7)
+    return name, int(lim) if lim else None
+
+
+def load_models():
+    try:
+        with open(MODEL_STATE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_models(st):
+    try:
+        os.makedirs(os.path.dirname(MODEL_STATE), exist_ok=True)
+        tmp = f"{MODEL_STATE}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, MODEL_STATE)
+    except OSError as e:
+        print(f"v2o_llm: 记录模型状态失败：{e}", file=sys.stderr)
+
+
+def mark_model(name, kind, msg=""):
+    """kind: ok | gone | busy | protocol。gone / busy 立即冷却；protocol 累计 PROTOCOL_STRIKES 次才冷却。"""
+    st = load_models()
+    m = st.setdefault(name, {})
+    now = round(time.time())
+    if kind == "ok":
+        m.update(last_ok=now, strikes=0, down_until=0, down_kind="", reason="")
+    else:
+        m.update(last_fail=now, reason=f"{kind}: {msg}"[:200])
+        if kind == "protocol":
+            m["strikes"] = m.get("strikes", 0) + 1
+        if kind != "protocol" or m["strikes"] >= PROTOCOL_STRIKES:
+            m.update(down_until=round(now + COOL[kind]), down_kind=kind)
+    save_models(st)
+
+
+def model_order():
+    """返回 (按顺序要试的 [(模型, 上下文上限)], 被降级的 [(模型, 原因类型, 剩余秒)])。"""
+    chain = [spec(x) for x in CHAIN_SPEC]
+    if PINNED:
+        return chain, []
+    st, now, healthy, cooled = load_models(), time.time(), [], []
+    for i, (name, lim) in enumerate(chain):
+        m = st.get(name, {})
+        if m.get("down_until", 0) > now:
+            cooled.append((m["down_until"], i, name, lim, m.get("down_kind") or "busy"))
+        else:
+            healthy.append((name, lim))
+    cooled.sort()
+    return healthy + [(n, l) for _, _, n, l, _ in cooled], [(n, k, int(u - now)) for u, _, n, _, k in cooled]
+
+
+def use_model(name):
+    global MODEL
+    MODEL = name
+
+
+def short():
+    return MODEL.split("/")[-1].replace(":free", "")
+
+
+class ModelDown(Exception):
+    """这个模型这次用不了。kind=gone/busy/protocol 记进模型状态；item=只是这一条不行（过长、被拒），不降级。"""
+    def __init__(self, kind, msg):
+        super().__init__(msg)
+        self.kind, self.msg = kind, msg
+
+
+def http_kind(e):
+    """HTTP 错误 → (模型状态类型, 响应正文)。401/403 是 key 的问题、不归模型，类型为 None。"""
+    try:
+        body = e.read().decode("utf-8", "replace")
+    except Exception:
+        body = ""
+    if e.code in (401, 403):
+        return None, body
+    if e.code in (404, 422) or any(h in body.lower() for h in GONE_HINTS):
+        return "gone", body
+    return "busy", body
 
 
 class ConfigError(Exception):
@@ -336,7 +441,99 @@ def revise_prompt(issues, stats, note, cj):
     return "\n".join(parts)
 
 
+def draft(msgs, log, save_log, W, stamp, need, ctx_lim):
+    """用当前 MODEL 起草（最多两次）。模型层面的失败抛 ModelDown，交给模型链换下一个；
+    缺 key、鉴权失败、网关连不上仍直接退出——换模型也没用。"""
+    if ctx_lim and need > ctx_lim:
+        log["steps"].append(f"单条过长: 预估 {need} > 上限 {ctx_lim}（{MODEL}）")
+        raise ModelDown("item", f"预估 {need} token > 上限 {ctx_lim}")
+    for attempt in range(2):  # 免费模型偶尔推理失控、耗尽 max_tokens 却没有正文：重试一次
+        think = REASONING == "high" or (REASONING == "retry" and attempt == 0)
+        label = f"{short()} 起草" + (f"（重试 {attempt}）" if attempt else "") + ("" if think else "·关推理")
+        out = ""
+        try:
+            with ui.stage(label) as st:
+                try:
+                    out = chat(msgs, log["calls"], st, think=think)
+                except Exception as e:
+                    st.fail = f"调用失败：{e}"
+                    raise
+                st.done = tokens(log["calls"])
+                if "===NOTE_MD_END===" not in out:
+                    st.fail = f"没有按协议输出（finish={log['calls'][-1]['finish_reason']}，{tokens(log['calls'])}）"
+                    with open(f"{W}/drafts/{stamp}-{short()}-raw{attempt}.txt", "w", encoding="utf-8") as fh:
+                        fh.write(out)  # 不合协议的原始输出也留底，否则无从排查（换模型时尤其需要）
+        except ConfigError as e:
+            log["steps"].append(f"配置错误: {e}"); save_log(); print(f"v2o_llm: 配置错误 {e}", file=sys.stderr); sys.exit(7)
+        except urllib.error.HTTPError as e:
+            if e.code == 400:
+                if attempt == 0:  # 第一次 400：可能是瞬时问题，再试一次
+                    log["steps"].append({"draft_retry": 1, "error": str(e), "model": MODEL})
+                    continue
+                # 两次 400：参数不认（模型问题）还是这一条太长 / 被审核（单条问题）？用最小探针分辨
+                pc = probe(think)
+                log["steps"].append({"probe": pc})
+                if pc == 0:
+                    log["steps"].append(f"单条被拒: {e}")
+                    raise ModelDown("item", "两次 400，最小探针正常：多半是字幕过长或内容审核")
+                if pc == -1:
+                    log["steps"].append(f"网关不可用: 探针 {pc}"); save_log(); print(f"v2o_llm: 网关不可用 探针 {pc}", file=sys.stderr); sys.exit(6)
+                if pc in (401, 403):
+                    log["steps"].append(f"配置错误: 探针 {pc}"); save_log(); print(f"v2o_llm: 配置错误 探针 {pc}", file=sys.stderr); sys.exit(7)
+                # 探针也是 4xx（429 除外）：这个模型不认这组参数，属于模型层面不可用；5xx / 429 才算暂时繁忙
+                kind = "busy" if pc >= 500 or pc == 429 else "gone"
+                log["steps"].append(f"配置错误: {e}（探针 {pc}，{MODEL}）" if kind == "gone" else f"网关不可用: 探针 {pc}")
+                raise ModelDown(kind, f"两次 400，探针 {pc}")
+            kind, body = http_kind(e)
+            if kind is None:  # 401 / 403：key 的问题，换模型也没用
+                log["steps"].append(f"配置错误: {e}"); save_log(); print(f"v2o_llm: 配置错误 {e}", file=sys.stderr); sys.exit(7)
+            if e.code < 500 and e.code not in (404, 422, 429) and kind != "gone":
+                log["steps"].append({"draft_retry": attempt + 1, "error": str(e), "model": MODEL})
+                continue
+            log["steps"].append({"model_down": MODEL, "kind": kind, "error": f"{e} {body[:200]}"})
+            raise ModelDown(kind, f"{e} {body[:200]}".strip())
+        except urllib.error.URLError as e:  # 连不上：网关不可用，换模型也没用
+            log["steps"].append(f"网关不可用: {e}"); save_log(); print(f"v2o_llm: 网关不可用 {e}", file=sys.stderr); sys.exit(6)
+        except Exception as e:  # 流到一半断线、读超时等：当作这次起草失败，重试
+            log["steps"].append({"draft_retry": attempt + 1, "error": f"{type(e).__name__}: {e}", "model": MODEL})
+            continue
+        note, cj = parse(out)
+        if note and cj:
+            return note, cj
+        log["steps"].append({"draft_retry": attempt + 1, "finish_reason": log["calls"][-1]["finish_reason"],
+                             "tail": out[-300:], "model": MODEL})
+    raise ModelDown("protocol", "两次起草都没有按协议输出")
+
+
+def models_cli(argv):
+    """v2o models：看模型链状态；v2o models reset [模型…]：清除记录（不写就全清）。"""
+    if argv[0] == "--models-reset":
+        st = load_models()
+        names = argv[1:] or sorted(st)
+        for n in names:
+            st.pop(n, None)
+        save_models(st)
+        print("已清除：" + ("、".join(names) or "（没有记录）"))
+        sys.exit(0)
+    st, now = load_models(), time.time()
+    print(f"模型链（{'V2O_LLM_MODEL 固定' if PINNED else 'V2O_LLM_MODELS' if os.environ.get('V2O_LLM_MODELS') else '默认'}）："
+          f"状态文件 {MODEL_STATE}")
+    for x in CHAIN_SPEC:
+        n, lim = spec(x)
+        m = st.get(n, {})
+        left = m.get("down_until", 0) - now
+        if left > 0:
+            state = f"已降级 {int(left // 3600)}h{int(left % 3600 // 60)}m 后恢复（{m.get('reason', '')}）"
+        else:
+            state = "正常" + (f"，不按协议计数 {m['strikes']}" if m.get("strikes") else "")
+        ok = time.strftime("%m-%d %H:%M", time.localtime(m["last_ok"])) if m.get("last_ok") else "-"
+        print(f"  {n}{'@' + str(lim) if lim else ''}  {state}  · 上次成功 {ok}")
+    sys.exit(0)
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("--models", "--models-reset"):
+        models_cli(sys.argv[1:])
     W = sys.argv[1].rstrip("/")
     ctx = json.load(open(f"{W}/ctx.json", encoding="utf-8"))
     for f in ("result.json", "duplicate.txt"):
@@ -360,61 +557,45 @@ def main():
         json.dump(log, open(f"{W}/llm_log.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": build_card(W, ctx)}]
-    # 模型上下文 token 数，0=不预估。网关 /models 不报上限；2026-11-29 实测 hy4 接受 52.4 万 token 的输入（更高未探，
-    # 再往上会被限流），默认取 520000。预估按「字符/1.5」偏保守（实测中文字幕约 0.54 token/字）。
-    ctx_lim = envnum("V2O_LLM_CTX", "520000", int)
+    # 模型上下文 token 数，0=不预估。网关 /models 不报上限；2026-11-29 实测 hy4 接受 52.4 万 token 的输入。
+    # 每个模型可在 V2O_LLM_MODELS 里用「名字@上下文」单独设；预估按「字符/1.5」偏保守。
+    ctx_default = envnum("V2O_LLM_CTX", "520000", int)
     need = int(sum(len(m["content"]) for m in msgs) / 1.5) + MAX_TOKENS
-    if ctx_lim and need > ctx_lim:
-        log["steps"].append(f"单条过长: 预估 {need} > V2O_LLM_CTX {ctx_lim}"); save_log()
-        print(f"v2o_llm: 单条过长（预估 {need} token > {ctx_lim}）", file=sys.stderr); sys.exit(8)
-    note = cj = None
-    for attempt in range(2):  # hy4 偶尔推理失控、耗尽 max_tokens 却没有正文：免费模型，重试一次
-        think = REASONING == "high" or (REASONING == "retry" and attempt == 0)
-        label = "hy4 起草" + (f"（重试 {attempt}）" if attempt else "") + ("" if think else "·关推理")
-        out = ""
+    order, cooled = model_order()
+    log["chain"] = [n for n, _ in order]
+    if cooled:
+        log["demoted"] = [{"model": n, "kind": k, "left_s": t} for n, k, t in cooled]
+        ui.line("  · 已降级到链尾：" + "、".join(f"{n}（{k}，约 {t // 3600 + 1} 小时后恢复）" for n, k, t in cooled))
+    tried, note, cj = [], None, None
+    for name, lim in order:
+        use_model(name)
+        log["model"] = name
         try:
-            with ui.stage(label) as st:
-                try:
-                    out = chat(msgs, log["calls"], st, think=think)
-                except Exception as e:
-                    st.fail = f"调用失败：{e}"
-                    raise
-                st.done = tokens(log["calls"])
-                if "===NOTE_MD_END===" not in out:
-                    st.fail = f"没有按协议输出（finish={log['calls'][-1]['finish_reason']}，{tokens(log['calls'])}）"
-        except ConfigError as e:
-            log["steps"].append(f"配置错误: {e}"); save_log(); print(f"v2o_llm: 配置错误 {e}", file=sys.stderr); sys.exit(7)
-        except urllib.error.HTTPError as e:
-            # 401/403 鉴权；404 模型不存在（如 :free 下架）；422 参数不认；400 连续两次：都是配置问题，回退 Claude 只会每条都烧额度
-            if e.code in (401, 403, 404, 422):
-                log["steps"].append(f"配置错误: {e}"); save_log(); print(f"v2o_llm: 配置错误 {e}", file=sys.stderr); sys.exit(7)
-            if e.code == 400 and attempt == 1:
-                # 两次 400 可能是参数不认（全局），也可能是这条太长/被审核（单条）。用最小探针分辨，
-                # 免得一条「毒药」视频把整个收件箱卡死（第三轮评审 #1）
-                pc = probe(think)
-                log["steps"].append({"probe": pc})
-                if pc == 0:
-                    log["steps"].append(f"单条被拒: {e}"); save_log()
-                    print("v2o_llm: 网关拒绝这一条（两次 400，最小探针正常：多半是字幕过长或内容审核）", file=sys.stderr); sys.exit(8)
-                if pc == -1 or pc >= 500 or pc == 429:
-                    log["steps"].append(f"网关不可用: 探针 {pc}"); save_log(); print(f"v2o_llm: 网关不可用 探针 {pc}", file=sys.stderr); sys.exit(6)
-                log["steps"].append(f"配置错误: {e}（探针 {pc}）"); save_log(); print(f"v2o_llm: 配置错误 {e}", file=sys.stderr); sys.exit(7)
-            if e.code >= 500 or e.code == 429:  # 429 已在 chat() 里退避重试过
-                log["steps"].append(f"网关不可用: {e}"); save_log(); print(f"v2o_llm: 网关不可用 {e}", file=sys.stderr); sys.exit(6)
-            log["steps"].append({"draft_retry": attempt + 1, "error": str(e)})  # 第一次 400：可能是瞬时问题，再试一次
+            note, cj = draft(msgs, log, save_log, W, stamp, need, ctx_default if lim is None else lim)
+        except ModelDown as d:
+            tried.append({"model": name, "kind": d.kind, "msg": d.msg[:300]})
+            log["failover"] = tried
+            if d.kind != "item":
+                mark_model(name, d.kind, d.msg)
+            more = (name, lim) != order[-1]
+            ui.line(f"  ↓ {name} 不可用（{d.kind}：{d.msg[:80]}）" + ("，换下一个模型" if more else ""))
             continue
-        except urllib.error.URLError as e:  # 连不上：网关不可用
-            log["steps"].append(f"网关不可用: {e}"); save_log(); print(f"v2o_llm: 网关不可用 {e}", file=sys.stderr); sys.exit(6)
-        except Exception as e:  # 流到一半断线、读超时等：当作这次起草失败，重试
-            log["steps"].append({"draft_retry": attempt + 1, "error": f"{type(e).__name__}: {e}"})
-            continue
-        note, cj = parse(out)
-        if note and cj:
-            break
-        log["steps"].append({"draft_retry": attempt + 1, "finish_reason": log["calls"][-1]["finish_reason"],
-                             "tail": out[-300:]})
+        mark_model(name, "ok")
+        break
     if not note or not cj:
-        save_log(); print("v2o_llm: 两次起草都没有按协议输出", file=sys.stderr); sys.exit(1)
+        save_log()
+        kinds = {t["kind"] for t in tried}
+        if "item" in kinds:
+            rc, why = 8, "可用模型都拒绝这一条（过长或审核）"
+        elif "protocol" in kinds:
+            rc, why = 1, "可用模型都没有按协议输出"
+        elif kinds <= {"gone"}:
+            rc, why = 7, "模型链里的模型都已下架或不可用，请更新 V2O_LLM_MODELS（v2o models 查看状态）"
+        else:
+            rc, why = 6, "模型链里的模型暂时都不可用（限流或上游故障）"
+        print(f"v2o_llm: {why}（" + ("；".join(f"{t['model']}={t['kind']}" for t in tried) or "模型链为空") + "）",
+              file=sys.stderr)
+        sys.exit(rc)  # exit: 1,6,7,8
     write(W, note, cj)
     snap("draft")
     issues, stats = lint(note, W)
@@ -429,7 +610,7 @@ def main():
     if TRIM and issues and rc in (0, 5):
         edit_msgs = [{"role": "system", "content": SYSTEM},
                      {"role": "user", "content": revise_prompt(issues, stats, note, cj)}]
-        with ui.stage("hy4 修订") as st:
+        with ui.stage(f"{short()} 修订") as st:
             try:
                 n2, c2 = parse(chat(edit_msgs, log["calls"], st, think=REASONING != "none"))
             except Exception as e:
@@ -496,7 +677,7 @@ def main():
                {"role": "user", "content": f"v2o_finalize.py 校验失败，逐条修正后输出完整的两个文件。\n\n【校验报错】\n{err}\n\n"
                 f"{PROTO}\n\n【当前 note.md】\n{note}\n\n【当前 canvas_spec.json】\n{cj}"}]
         try:
-            with ui.stage(f"hy4 修错第 {rnd + 1} 轮") as st:
+            with ui.stage(f"{short()} 修错第 {rnd + 1} 轮") as st:
                 n3, c3 = parse(chat(fix, log["calls"], st, think=REASONING != "none"))
                 st.done = tokens(log["calls"])
         except Exception as e:

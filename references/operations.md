@@ -71,3 +71,21 @@ yt-dlp 遇到 412/429/567 限流时自动指数退避重试（默认最多 3 次
 - `python3 tests/test_ladder.py`（假网关 + 假 claude 跑真 `bin/v2o`，需能绑定本地端口）、`test_lint.py`、`test_guard.py`、`test_fetch.py`、`test_runs.py`、`test_run.py`、`test_canary.py`、`test_gateway.py`、`test_card.py`、`test_exit_codes.py`、`test_series.py`、`test_outcome.py`，都不联网、不花额度。
 - 改提示词或阈值：`scripts/v2o_bench.py <输出目录> <缓存id>…` 用缓存字幕回归对比（只调 hy4，写临时 vault）。
 - 改质检规则：`V2O_VAULT=… python3 scripts/v2o_calib.py [hy4 笔记目录…]` 用 vault 里的 Claude 笔记做交换对照、时间切分留出、分层通过率和浅化削弱。
+
+## 6. 模型链与自动降级（v2o_llm.py）
+
+- **配置**：`~/.config/v2o/config.sh` 里设 `export V2O_LLM_MODELS="模型A,模型B@200000,模型C"`，按优先级排列；`@数字` 是这个模型的上下文上限（不写用 `V2O_LLM_CTX`）。
+- **固定单个模型**：设了 `V2O_LLM_MODEL` 就只用它，不重排、不跳过（评测 `v2o_bench`、canary 用）。
+- **失效后怎么处理**：不剔除，降到链尾并冷却；冷却期过了自动回原位。状态记在 `~/.config/v2o/models.json`。
+
+| 失败 | 判定 | 冷却 | 本条怎么办 |
+|---|---|---|---|
+| 404 / 422 / 正文含「free period has ended」「isn't included」等 | `gone` | 7 天（`V2O_LLM_COOL_GONE`） | 换下一个模型 |
+| 429 退避后仍失败、上游 5xx、两次 400 且探针 5xx | `busy` | 1 小时（`V2O_LLM_COOL_BUSY`） | 换下一个模型 |
+| 两次起草都没按协议输出 | `protocol` | 累计 `V2O_LLM_PROTOCOL_STRIKES`（默认 2）次后冷却 1 天 | 换下一个模型；原始输出存 `drafts/*-raw*.txt` |
+| 超过该模型上下文、两次 400 且探针正常 | `item` | 不降级 | 换下一个模型 |
+| 401/403、缺 key、网关连不上 | — | — | 照旧：`llm:7` / `llm:6` 整批暂停（换模型也没用） |
+
+- **全部模型都失败时的退出码**：有 `item` → `llm:8`；有 `protocol` → `llm:1`（都交给 Claude 重写）；全是 `gone` → `llm:7`；其余 → `llm:6`（后两种整批暂停）。
+- **查看 / 重置**：`v2o models` 看每个模型的状态、降级原因和上次成功时间；`v2o models reset [模型…]` 清除记录。
+- **记录**：`llm_log.json` 里的 `model` 是实际用到的模型，`failover` 是本条换过的模型和原因，`demoted` 是开跑时已被降级的模型；`result.json` 的 `engine` 也是实际模型。
