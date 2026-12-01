@@ -64,7 +64,7 @@ class Unit(unittest.TestCase):
         self.assertEqual([n for n, _ in m.model_order()[0]], ["b", "a"])
 
     def test_cooldown_expires(self):
-        m = self.llm(V2O_LLM_MODELS="a,b", V2O_LLM_COOL_BUSY="0")
+        m = self.llm(V2O_LLM_MODELS="a,b", V2O_LLM_COOL_BUSY="-5")
         m.mark_model("a", "busy", "503")
         time.sleep(0.01)
         self.assertEqual([n for n, _ in m.model_order()[0]], ["a", "b"])
@@ -82,6 +82,16 @@ class Unit(unittest.TestCase):
         self.assertEqual(m.http_kind(FakeErr(503, "upstream overloaded"))[0], "busy")
         self.assertEqual(m.http_kind(FakeErr(429, ""))[0], "busy")
         self.assertIsNone(m.http_kind(FakeErr(401, ""))[0])
+
+    def test_parse_tolerates_missing_note_end(self):
+        m = self.llm()
+        note = "---\ntitle: \"x\"\n---\n\n# x\n正文"
+        cj = '{"sections": [], "relations": []}'
+        full = f"===NOTE_MD_BEGIN===\n{note}\n===NOTE_MD_END===\n===CANVAS_JSON_BEGIN===\n{cj}\n===CANVAS_JSON_END==="
+        self.assertEqual(m.parse(full), (note, cj))
+        no_end = f"===NOTE_MD_BEGIN===\n{note}\n===CANVAS_JSON_BEGIN===\n{cj}\n===CANVAS_JSON_END==="
+        self.assertEqual(m.parse(no_end), (note, cj))  # minimax 实测漏写 NOTE_MD_END
+        self.assertEqual(m.parse(f"===NOTE_MD_BEGIN===\n{note}\n"), (None, None))  # 缺 Canvas 仍算不合协议
 
     def test_bad_ctx_spec_is_config_error(self):
         m = self.llm(V2O_LLM_MODELS="a@big")

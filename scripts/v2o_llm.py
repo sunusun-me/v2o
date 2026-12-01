@@ -302,6 +302,8 @@ def parse(txt):
         m = re.search(re.escape(a) + r"\s*\n(.*?)\n\s*" + re.escape(b), txt, re.S)
         return m[1].strip() if m else None
     note = grab("===NOTE_MD_BEGIN===", "===NOTE_MD_END===")
+    if note is None:  # 漏写 NOTE_MD_END（minimax 实测会漏）：以 CANVAS_JSON_BEGIN 为笔记的结束
+        note = grab("===NOTE_MD_BEGIN===", "===CANVAS_JSON_BEGIN===")
     cj = grab("===CANVAS_JSON_BEGIN===", "===CANVAS_JSON_END===")
     if cj:
         cj = re.sub(r"^```(?:json)?\s*|\s*```$", "", cj)
@@ -470,7 +472,7 @@ def draft(msgs, log, save_log, W, stamp, need, ctx_lim):
                     st.fail = f"调用失败：{e}"
                     raise
                 st.done = tokens(log["calls"])
-                if "===NOTE_MD_END===" not in out:
+                if not all(parse(out)):
                     st.fail = f"没有按协议输出（finish={log['calls'][-1]['finish_reason']}，{tokens(log['calls'])}）"
                     with open(f"{W}/drafts/{stamp}-{short()}-raw{attempt}.txt", "w", encoding="utf-8") as fh:
                         fh.write(out)  # 不合协议的原始输出也留底，否则无从排查（换模型时尤其需要）
