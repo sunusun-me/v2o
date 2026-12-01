@@ -132,6 +132,17 @@ def model_order():
     return healthy + [(n, l) for _, _, n, l, _ in cooled], [(n, k, int(u - now)) for u, _, n, _, k in cooled]
 
 
+def re_mode():
+    """当前模型关推理时 reasoning_effort 怎么发：默认 "none"；"omit" = 不发（模型不认 none 时自动记下）。"""
+    return load_models().get(MODEL, {}).get("reasoning_effort") or "none"
+
+
+def set_model_flag(name, key, val):
+    st = load_models()
+    st.setdefault(name, {})[key] = val
+    save_models(st)
+
+
 def use_model(name):
     global MODEL
     MODEL = name
@@ -206,8 +217,8 @@ def chat(messages, log, st=None, think=True):
     payload = {"model": MODEL, "messages": messages, "max_tokens": MAX_TOKENS, "temperature": 0.3, "stream": stream}
     if stream:
         payload["stream_options"] = {"include_usage": True}
-    if not think:
-        payload["reasoning_effort"] = "none"
+    if not think and re_mode() != "omit":
+        payload["reasoning_effort"] = re_mode()
     req = urllib.request.Request(f"{BASE}/chat/completions", data=json.dumps(payload).encode(), method="POST",
                                  headers={"Content-Type": "application/json",
                                           "Authorization": "Bearer " + api_key()})
@@ -268,8 +279,8 @@ def probe(think):
     """最小请求（同模型同参数、max_tokens=8）：分辨「这一条被拒」与「模型/参数整体不可用」。
     返回 0 成功、HTTP 状态码，或 -1 连不上。"""
     payload = {"model": MODEL, "messages": [{"role": "user", "content": "回复 ok"}], "max_tokens": 8, "stream": False}
-    if not think:
-        payload["reasoning_effort"] = "none"
+    if not think and re_mode() != "omit":
+        payload["reasoning_effort"] = re_mode()
     req = urllib.request.Request(f"{BASE}/chat/completions", data=json.dumps(payload).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key()})
     try:
@@ -467,6 +478,15 @@ def draft(msgs, log, save_log, W, stamp, need, ctx_lim):
             log["steps"].append(f"配置错误: {e}"); save_log(); print(f"v2o_llm: 配置错误 {e}", file=sys.stderr); sys.exit(7)
         except urllib.error.HTTPError as e:
             if e.code == 400:
+                try:
+                    body = e.read().decode("utf-8", "replace")
+                except Exception:
+                    body = ""
+                if not think and "reasoning_effort" in body and re_mode() != "omit":
+                    set_model_flag(MODEL, "reasoning_effort", "omit")
+                    log["steps"].append({"adapt": MODEL, "reasoning_effort": "omit", "error": body[:200]})
+                    ui.line(f"  · {short()} 不接受 reasoning_effort=none，以后调用它不再带这个参数")
+                    return draft(msgs, log, save_log, W, stamp, need, ctx_lim)
                 if attempt == 0:  # 第一次 400：可能是瞬时问题，再试一次
                     log["steps"].append({"draft_retry": 1, "error": str(e), "model": MODEL})
                     continue

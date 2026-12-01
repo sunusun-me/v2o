@@ -92,7 +92,7 @@ class Unit(unittest.TestCase):
 
 class Gateway:
     """假网关：dead 模型返回 404「免费期结束」，good 模型正常出稿。"""
-    def __init__(self, dead=("dead",), busy=()):
+    def __init__(self, dead=("dead",), busy=(), picky=()):
         self.calls = []
         gw = self
 
@@ -103,6 +103,10 @@ class Gateway:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 gw.calls.append(body["model"])
+                if body["model"] in picky and body.get("reasoning_effort") == "none":
+                    b = json.dumps({"error": {"message": "This model does not support `reasoning_effort` value `none`."}}).encode()
+                    self.send_response(400); self.send_header("Content-Length", str(len(b))); self.end_headers()
+                    self.wfile.write(b); return
                 if body["model"] in dead or body["model"] in busy:
                     code = 404 if body["model"] in dead else 503
                     b = json.dumps({"error": {"message": "This model's free period has ended." if code == 404 else "overloaded"}}).encode()
@@ -152,6 +156,15 @@ class Integration(unittest.TestCase):
         self.assertEqual(p2.returncode, 0, p2.stderr[-800:])
         self.assertEqual(gw.calls[0], "good")
         self.assertNotIn("dead", gw.calls)
+
+    def test_adapts_to_model_rejecting_reasoning_none(self):
+        gw = Gateway(picky=("picky",))
+        p, st, log, *_ = self.run_llm(gw, V2O_LLM_MODELS="picky,good")
+        self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        self.assertEqual(log["model"], "picky")  # 没有被误判成下架、也没有换到 good
+        self.assertEqual(st["picky"]["reasoning_effort"], "omit")
+        self.assertNotIn("down_until", {k: v for k, v in st["picky"].items() if v})
+        self.assertNotIn("good", gw.calls)
 
     def test_all_gone_is_config_error(self):
         p, st, log, *_ = self.run_llm(Gateway(dead=("x", "y")), V2O_LLM_MODELS="x,y")
