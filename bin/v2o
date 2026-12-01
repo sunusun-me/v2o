@@ -34,6 +34,8 @@
 #                 查重范围是 V2O_DEDUPE_DIR，未设置时用 V2O_VAULT；合集视频只按链接查重
 set -uo pipefail
 
+main() {
+
 SKILL="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0")")/.." && pwd)"
 CONF="${V2O_CONFIG:-$HOME/.config/v2o/config.sh}"
 [ -f "$CONF" ] && source "$CONF"
@@ -230,5 +232,10 @@ case "$1" in
   schedule) shift; schedule "${1:-}" ;;
   series|-s) shift; lock; python3 "$SKILL/scripts/v2o_series.py" "$V2O_INBOX" "$V2O_DEDUPE_DIR" "$@" ;;
   -h|--help|help) sed -n '2,/^set -uo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
+  list|ls) echo "list 不是 v2o 的子命令。要看收件箱用 v2o status 或 v2o inbox" >&2; exit 2 ;;
+  -*)     echo "未知选项：$1（见 v2o help）" >&2; exit 2 ;;
   *)      lock; printf '%s\t-\t\n' "$@" | run_list direct ;;
 esac
+}
+main "$@"
+exit
