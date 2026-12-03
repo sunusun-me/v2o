@@ -19,6 +19,7 @@ CODES = {
     "fetch_no_subs": "无字幕或字幕不完整", "fetch_download": "下载失败", "fetch_cookie": "cookie 过期或站点要求登录", "fetch_bad_url": "不是有效链接",
     "fetch_clone": "仓库克隆失败", "fetch_asr": "语音转写中断或失败", "fetch_other": "抓取其他失败",
     "gateway_down": "网关不可用（暂停）", "config": "网关配置错误（暂停）", "internal": "内部错误（暂停）",
+    "claude_streak": "连续多条都要 Claude 重写（成本熔断，暂停）", "interrupted": "被中断（Ctrl-C）",
     "claude_failed": "Claude 兜底后仍未通过", "gateway_reject": "网关拒绝这一条（过长/审核），Claude 也没救回", "unknown": "未分类",
 }
 FETCH_CODE = {("video", 3): "fetch_no_subs", ("video", 4): "fetch_download", ("video", 5): "fetch_cookie", ("video", 2): "fetch_bad_url",

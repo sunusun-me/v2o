@@ -4,6 +4,23 @@
 
 分工原则：**脚本做确定性的事**（抓字幕、查重、质检、校验、Canvas 布局、写入），**模型只写两个文件**（`note.md`、`canvas_spec.json`）。起草走网关上的免费模型链（`V2O_LLM_MODELS`，失效自动降级换下一个；`hy4` 是这条起草引擎的名字），Claude 只做兜底。
 
+## Quickstart
+
+1. **依赖**：macOS 或 Linux，`python3` ≥ 3.9、`yt-dlp`、`ffmpeg`、`rg`（ripgrep）；兜底要用 Claude 时装 [Claude Code](https://docs.claude.com/en/docs/claude-code)（`claude` 命令）。
+2. **放进 PATH**：`ln -s "$PWD/bin/v2o" ~/.local/bin/v2o`（或把 `bin/` 加进 PATH）。
+3. **最小配置** `~/.config/v2o/config.sh`：
+   ```bash
+   export V2O_VAULT="$HOME/Documents/Obsidian"          # 笔记写到哪个 vault
+   export V2O_LLM_BASE="http://127.0.0.1:3002/v1"       # 任意 OpenAI 兼容网关（new-api / one-api / OpenRouter 等）
+   export V2O_LLM_MODELS="模型A,模型B"                   # 起草用的模型链，按优先级
+   # 不用网关、只用 Claude：export V2O_ENGINE=claude
+   ```
+   网关 key 写进 `~/.config/v2o/llm.key`（一行）。
+4. **先验证抓取**：`v2o fetch '<URL>'`——只下载字幕、不调模型；成功会打印工作目录。
+5. **跑一条**：`v2o '<URL>'`。同一时间只运行一个 v2o（自带锁）。
+
+全部开关、退出码与故障处理见 [references/operations.md](references/operations.md)。
+
 ## 用法
 
 ```bash
@@ -22,13 +39,18 @@ v2o canary [report|rebase [--run]]  # 3 条固定视频各重跑 hy4 2 次，和
 v2o fetch '<URL>'           # 只抓取，不调模型（调试用）
 v2o gateway [start|stop]    # 看 hy4 网关是否在线；start 用 detached-run 拉起（在 Terminal.app 里运行）
 v2o schedule on|off         # 每日定时处理收件箱
+v2o models [reset [模型…]]  # 看模型链状态（降级、冷却、付费清单）
+v2o review pack|save|stats  # 外部盲评：打包材料、存档评审、台账统计（docs/REVIEW.md）
+v2o publish                 # 维护者用：跑全部测试后同步到公开仓库
 ```
 
 选项：`--refresh` 重新下载字幕，`--force` 重复时仍处理（另存为 `(2)`），`--sleep N` 每条之间等 N 秒（防 B 站 567 限流）。
 
 ## 配置
 
-`~/.config/v2o/config.sh`：`V2O_VAULT`（vault 路径）、`V2O_ENGINE`（hy4 / claude）、`V2O_LLM_MODEL`、`V2O_LLM_BASE`、`V2O_COOKIES_BROWSER` / `V2O_COOKIES_FILE` 等。网关 key 放 `~/.config/v2o/llm.key`。全部开关见 [SKILL.md](SKILL.md) 第 2.5 节。
+`~/.config/v2o/config.sh`：`V2O_VAULT`（vault 路径）、`V2O_ENGINE`（hy4 / claude）、`V2O_LLM_MODEL`、`V2O_LLM_BASE`、`V2O_COOKIES_BROWSER` / `V2O_COOKIES_FILE` 等。网关 key 放 `~/.config/v2o/llm.key`。全部开关见 [references/operations.md](references/operations.md)。
+
+成本与隐私的默认值：Claude 兜底每次最多 2 美元（`V2O_CLAUDE_BUDGET`，`off` 关闭）；同一批连续 3 条都要 Claude 重写就暂停（`V2O_CLAUDE_STREAK`）；设了付费清单 `V2O_PAID_MODELS` 时，清单里的模型要先同意才用，清单读坏时除 `:free` 外一律先问。发给网关的只有字幕和元数据；关注点和同频道笔记名只在记录了 `V2O_LLM_DATA_POLICY` 后才发。
 
 ## 流程
 
@@ -47,12 +69,19 @@ v2o schedule on|off         # 每日定时处理收件箱
 ## 测试与评测
 
 ```bash
+for t in tests/test_*.py; do python3 "$t" || echo "FAIL $t"; done   # 全部（约 1 分钟）
+
 python3 tests/test_ladder.py    # 假网关 + 假 claude 跑真 bin/v2o（需能绑定本地端口）
-python3 tests/test_lint.py      # 质检规则
-python3 tests/test_guard.py     # 修订守卫、双链裁剪、Canvas 整理
+python3 tests/test_lint.py      # 质检规则、可执行内容白名单
+python3 tests/test_guard.py     # 修订/修错守卫、双链裁剪与对齐、Canvas 整理
 python3 tests/test_fetch.py     # 字幕完整性检查、来源降级、Agent Reach 字段校验
 python3 tests/test_runs.py      # 运行记录与统计
-python3 tests/test_run.py       # 传给 Claude 的环境变量
+python3 tests/test_run.py       # Claude 环境变量白名单、预算、超时、成本熔断、空输出
+python3 tests/test_failover.py  # 模型链降级、付费闸门、断线记 busy
+python3 tests/test_publish.py   # 发布前检查（白名单、脱敏、测试）
+python3 tests/test_review.py    # 外部盲评的打包、整页解析、证据核验
+python3 tests/test_vcp_share.py # 与 vcp bench 共用模型判断
+python3 tests/test_series_hint.py  # 合集提示
 python3 tests/test_canary.py    # canary 判定
 python3 tests/test_gateway.py   # 网关存活判定、canary 离线时不跑
 python3 tests/test_card.py      # 发给网关的任务卡（笔记名、不外发本机路径）

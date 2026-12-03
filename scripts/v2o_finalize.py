@@ -7,7 +7,7 @@
 退出码: 0 成功（stdout 打印 JSON 结果） / 1 校验失败（stderr 列出全部问题，vault 不做任何改动）
         5 与已有笔记重复（不写入，设 V2O_FORCE=1 可强制另存）
 """
-import json, math, os, re, sys, uuid
+import json, math, os, re, sys, unicodedata, uuid
 
 from v2o_dedupe import find_duplicate
 
@@ -22,6 +22,79 @@ def die(errs, warns):
         print("❌", e, file=sys.stderr)
     print(f"\n校验失败：{len(errs)} 个错误。按上面逐条修正产出文件后重跑。vault 未改动。", file=sys.stderr)
     sys.exit(1)
+
+
+def _link_key(s):
+    """双链比对用的宽松键：忽略大小写、空白、全/半角标点差异。"""
+    s = unicodedata.normalize("NFKC", s).lower()
+    return re.sub(r"[\s\-_—–·・:：,，.。'\"“”‘’()（）\[\]【】]", "", s)
+
+
+def vault_note_names(vault=None):
+    vault = vault or VAULT
+    if not os.path.isdir(vault):
+        return []
+    return sorted({f[:-3] for _, _, fs in os.walk(vault) for f in fs if f.endswith(".md")})
+
+
+def align_links(note, names):
+    """把写法稍有出入的 [[x]] 对上 vault 里已有笔记的确切文件名（大小写、空格、全半角标点）。
+    两条引擎都经过 finalize，所以在这里统一做（R12031127 第 2 条）。对不上的保持原样：
+    Obsidian 里未建笔记的 [[概念]] 本身就是知识图谱的概念节点，不降级。→ (新笔记, 改写数)"""
+    exact = set(names)
+    loose = {}
+    for n in names:
+        loose.setdefault(_link_key(n), n)
+    fixed = 0
+
+    def sub(m):
+        nonlocal fixed
+        target, rest = m[1], m[2] or ""
+        if target in exact:
+            return m[0]
+        hit = loose.get(_link_key(target))
+        if not hit:
+            return m[0]
+        fixed += 1
+        return f"[[{hit}{rest}]]" if rest else f"[[{hit}|{target}]]"
+    return re.sub(r"\[\[([^\]|#]+?)((?:[#|][^\]]*)?)\]\]", sub, note), fixed
+
+
+# 可执行内容白名单（确定性，不靠提示词）：Obsidian 里会被执行或加载外部内容的写法一律拒收。
+# 普通代码块、行内代码里的同样字样只是文本，不拦（仓库笔记常引用 HTML/JS 代码）。
+EXEC_FENCE = re.compile(r"^\s*(```|~~~)\s*\{?\s*(dataviewjs|dataview|tracker|templater|button|meta-bind-js|js-engine)\b", re.I)
+EXEC_INLINE = [
+    (re.compile(r"<%[\s\S]*?%>"), "Templater 语法 <% %>"),
+    (re.compile(r"<\s*script\b", re.I), "<script> 标签"),
+    (re.compile(r"<\s*iframe\b", re.I), "<iframe> 标签"),
+    (re.compile(r"<\s*(object|embed)\b", re.I), "<object>/<embed> 标签"),
+    (re.compile(r"\bon(load|error|click|mouseover)\s*=", re.I), "HTML 事件属性"),
+    (re.compile(r"javascript\s*:", re.I), "javascript: 链接"),
+    (re.compile(r"(?<!`)`=\s*[^`]+`|`\$=[^`]+`"), "Dataview 行内查询 `= …`"),
+]
+
+
+def unsafe_content(text, label="笔记"):
+    """返回违规列表（空 = 干净）。代码围栏内只查语言标记，正文查全部规则。"""
+    bad, fence, prose = [], None, []
+    for i, line in enumerate(text.splitlines(), 1):
+        if EXEC_FENCE.match(line):
+            bad.append(f"{label} 第 {i} 行：不允许 ```{EXEC_FENCE.match(line)[2]} 代码块（会在 Obsidian 里执行）")
+        m = re.match(r"^\s*(```|~~~)", line)
+        if m:
+            fence = None if fence == m[1] else (fence or m[1])
+            prose.append("")
+            continue
+        prose.append("" if fence else line)
+    for i, line in enumerate(prose, 1):
+        for rx, what in EXEC_INLINE:
+            if what.startswith("Dataview"):
+                hit = rx.search(line)
+            else:
+                hit = rx.search(re.sub(r"`[^`]*`", "", line))
+            if hit:
+                bad.append(f"{label} 第 {i} 行：不允许 {what}（可执行或会加载外部内容），改成普通文字描述")
+    return bad
 
 
 def parse_frontmatter(text):
@@ -95,6 +168,7 @@ def check_note(note, ctx, errs, warns):
             errs.append(f"时间戳 [{disp}] 显示 {sec}s 但链接是 t={m[1]}")
         if dur and sec > dur + 5:
             errs.append(f"时间戳 [{disp}] 超出视频时长 {ctx.get('duration')}")
+    errs += unsafe_content(note)
     body = note.split("---", 2)[-1]
     if len(re.sub(r"\s", "", body)) < 1500:
         warns.append("正文不足 1500 字，深度可能不够")
@@ -196,6 +270,9 @@ def main():
     if errs:
         die(errs, warns)
     note = link_timestamps(open(f"{work}/note.md", encoding="utf-8").read(), ctx)
+    note, n_aligned = align_links(note, vault_note_names())
+    if n_aligned:
+        warns.append(f"已把 {n_aligned} 个双链对上 vault 里已有笔记的确切文件名")
     try:
         spec = json.load(open(f"{work}/canvas_spec.json", encoding="utf-8"))
     except Exception as e:

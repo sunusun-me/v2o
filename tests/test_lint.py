@@ -4,6 +4,7 @@ import json, os, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
+from v2o_finalize import unsafe_content  # noqa: E402
 from v2o_lint import cites, fix_title, ground, kp_chars_median, under  # noqa: E402
 
 CTX = {"title": "Spanda Kārikā 精读", "channel": "snowsir", "description": ""}
@@ -184,6 +185,32 @@ class FixTitle(unittest.TestCase):  # 叙事类标题统一以「叙事拆解」
         biz = narr("低启动成本转售生意：从 70 美元到月销 1.5 万美元", disclaimer=False)
         self.assertEqual(fix_title(biz), (biz, None))
 
+
+
+class Unsafe(unittest.TestCase):
+    """finalize 可执行内容白名单（R12031105 第 1 条）。"""
+    BAD = {
+        "dataviewjs": "```dataviewjs\ndv.list([1])\n```",
+        "dataview": "```dataview\nLIST FROM #x\n```",
+        "templater": "今天是 <% tp.date.now() %>",
+        "script": "<script>alert(1)</script>",
+        "iframe": '<iframe src="https://x.y"></iframe>',
+        "javascript": "[点我](javascript:alert(1))",
+        "onerror": '<img src=x onerror=alert(1)>',
+        "dv_inline": "共 `= this.file.size` 字节",
+    }
+
+    def test_each_blocked(self):
+        for k, txt in self.BAD.items():
+            with self.subTest(k):
+                self.assertTrue(unsafe_content("# t\n\n" + txt + "\n"), k)
+
+    def test_plain_code_ok(self):
+        ok = "讲 HTML：\n```html\n<script src=a.js></script>\n<iframe></iframe>\n```\n行内 `<script>` 和 `javascript:` 也只是文本。\n- 普通知识点 [[概念]]"
+        self.assertEqual(unsafe_content(ok), [])
+
+    def test_line_number_reported(self):
+        self.assertIn("第 3 行", unsafe_content("a\nb\n<script>\n")[0])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

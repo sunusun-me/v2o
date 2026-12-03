@@ -5,7 +5,8 @@ import json, os, re, shutil, sys, tempfile, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
 from v2o_lint import links, trim_links  # noqa: E402
-from v2o_llm import fix_canvas, revise_ok  # noqa: E402
+from v2o_finalize import align_links  # noqa: E402
+from v2o_llm import fix_canvas, hard_keep, revise_ok  # noqa: E402
 
 FX = os.path.join(HERE, "fixture")
 GOOD = open(f"{FX}/good_note.md").read()
@@ -42,6 +43,14 @@ class Guard(unittest.TestCase):
 
     def test_fix_but_change_number_rejected(self):  # 字幕说「五十米」，改成「八十米」
         self.assertFalse(self.ok(GOOD.replace("一般不到五十米", "一般不到八十米"))[0])
+
+    def test_fix_round_dropping_half_timestamps_rejected(self):  # R12031121 第 4 条：修错轮也过硬保留
+        ts = re.findall(r" \[\d{2}:\d{2}\]", GOOD)
+        cut = GOOD
+        for x in ts[::2]:
+            cut = cut.replace(x, "", 1)
+        self.assertFalse(hard_keep(self.W, GOOD, cut)[0])
+        self.assertTrue(hard_keep(self.W, GOOD, GOOD.replace("待核实", "待核实（已标）"))[0])
 
     def test_fix_but_drop_timestamps_rejected(self):
         self.assertFalse(self.ok(GOOD.replace(" [01:30]", "").replace(" [02:30]", ""))[0])
@@ -105,6 +114,24 @@ class FixCanvas(unittest.TestCase):
         self.assertEqual(fix_canvas(cj), (cj, []))
         self.assertEqual(fix_canvas("{bad"), ("{bad", []))
 
+
+
+class AlignLinks(unittest.TestCase):  # R12031127 第 2 条
+    NAMES = ["2026-10-05 斯坦福 CS329A 第 4 讲：Agent 如何变强", "Prompt Engineering"]
+
+    def test_loose_match_rewritten_to_exact(self):
+        n, k = align_links("见 [[prompt engineering]] 和 [[2026-10-05 斯坦福 CS329A 第4讲:Agent如何变强]]", self.NAMES)
+        self.assertEqual(k, 2)
+        self.assertIn("[[Prompt Engineering|prompt engineering]]", n)
+        self.assertIn("[[2026-10-05 斯坦福 CS329A 第 4 讲：Agent 如何变强|", n)
+
+    def test_exact_and_unknown_untouched(self):
+        src = "[[Prompt Engineering]] [[全新概念]] [[Prompt Engineering#小节|别名]]"
+        self.assertEqual(align_links(src, self.NAMES), (src, 0))
+
+    def test_alias_kept(self):
+        n, k = align_links("[[prompt  engineering|提示工程]]", self.NAMES)
+        self.assertEqual((n, k), ("[[Prompt Engineering|提示工程]]", 1))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

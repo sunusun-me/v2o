@@ -11,7 +11,7 @@
 import glob, json, os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from v2o_finalize import VAULT, BAD, parse_frontmatter, check_spec, build_canvas, die  # noqa: E402
+from v2o_finalize import VAULT, BAD, parse_frontmatter, check_spec, build_canvas, die, unsafe_content  # noqa: E402
 
 REPO_DIR = os.environ.get("V2O_REPO_DIR", "repos")
 REF_RE = re.compile(r"(?<![\[\w])\[((?:[\w.@+-]+/)*[\w.@+-]+):(\d+)(?:-(\d+))?\](?![(\]])")
@@ -89,6 +89,7 @@ def main():
         for k in ["title", "source", "commit", "created", "type", "tags"]:
             if not fm.get(k):
                 errs.append(f"overview.md: frontmatter 缺 {k}")
+    errs += unsafe_content(ov, "overview.md")
     if "[!abstract]" not in ov:
         errs.append("overview.md: 缺少 > [!abstract]")
     if len(re.findall(r"^>\s*\[!(\w+)\]", ov, re.M)) < 3:
@@ -104,6 +105,7 @@ def main():
     # 模块
     for name, (p, t) in mods.items():
         lb = os.path.basename(p)
+        errs += unsafe_content(t, lb)
         if check_refs(t, lb, ctx, lc, errs) < 5:
             errs.append(f"{lb}: 代码引用少于 5 处")
         if len(re.sub(r"\s", "", t.split("---", 2)[-1])) < 800:

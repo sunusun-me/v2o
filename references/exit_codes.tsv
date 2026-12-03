@@ -22,3 +22,5 @@ scripts/v2o_llm.py	70	internal	内部错误
 scripts/v2o_canary.py	6	gateway_down	网关离线，canary 没有运行
 scripts/v2o_gateway.py	6	gateway_down	网关离线 / 拉起后未上线
 scripts/v2o_gateway.py	7	config	找不到网关程序或 detached-run
+scripts/v2o_run.py	130	interrupted	被 Ctrl-C 中断（bin/v2o 按暂停处理，本条留在收件箱）
+scripts/v2o_llm.py	130	interrupted	被 Ctrl-C 中断（不是内部错误）

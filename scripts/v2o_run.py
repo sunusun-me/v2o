@@ -23,11 +23,27 @@ import v2o_outcome as outcome  # noqa: E402
 
 E = os.environ
 SKILL = E.get("SKILL") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LOG = E.get("V2O_LOG") or os.path.expanduser("~/Library/Logs/v2o.log")
+LOG = E.get("V2O_LOG") or os.path.expanduser("~/.cache/v2o/v2o.log")
 CACHE = E.get("V2O_CACHE") or os.path.expanduser("~/.cache/v2o")
 VAULT = E.get("V2O_VAULT", "")
 LLM_MODEL = E.get("V2O_LLM_MODEL", "tencent/hy4-flash:free")
 DIARY_DIGEST = E.get("V2O_DIARY_DIGEST", "0") == "1"  # 学习日记摘要开关，默认关
+
+
+def envint(name, default):
+    """容错读整数环境变量：空或写错 → 默认值，不让一个笔误让整条崩掉（第 4 轮评审）。"""
+    try:
+        return int(str(E.get(name, "")).strip() or default)
+    except ValueError:
+        return default
+
+
+# 子进程超时（秒），都可用环境变量覆盖（R12031121 第 2 条）
+T_FETCH = envint("V2O_FETCH_TIMEOUT", 900)      # 含 ASR 转写，留足
+T_LLM = envint("V2O_LLM_TIMEOUT", 3600)         # v2o_llm 整个模型链（含修订、修错）的总时限
+T_CLAUDE = envint("V2O_CLAUDE_TIMEOUT", 1800)   # 单次 Claude 修稿 / 重写
+T_SHORT = 180                                   # 查重等
+CLAUDE_STREAK = envint("V2O_CLAUDE_STREAK", 3)  # 同一批连续几条走到 Claude 重写就暂停；0 = 不熔断
 
 PROMPT = """使用 video-to-obsidian skill 的「提炼」流程处理这个视频（skill 说明的只读副本在 {W}/_skill/SKILL.md）。
 工作目录：{W}（ctx.json 是元数据，transcript.md 是清洗好的带时间戳字幕）。
@@ -104,11 +120,22 @@ def say(msg):
         f.write(line + "\n")
 
 
-def run(cmd, cwd=None, env=None):
-    """子进程 stdout 返回，stderr 追加进日志。"""
-    with open(LOG, "a", encoding="utf-8") as lf:
-        p = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=lf, text=True)
-    return p.returncode, p.stdout
+def run(cmd, cwd=None, env=None, timeout=None):
+    """子进程 stdout 返回，stderr 追加进日志。命令不存在 → rc 127；超时 → rc 124（原因记进 TRACE["run_err"]）。"""
+    try:
+        with open(LOG, "a", encoding="utf-8") as lf:
+            p = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=lf, text=True, timeout=timeout)
+        return p.returncode, p.stdout
+    except subprocess.TimeoutExpired:
+        why = f"{os.path.basename(cmd[0])} 超过 {timeout} 秒未结束，已终止"
+        TRACE["run_err"] = why
+        say(f"  ⏱ {why}")
+        return 124, ""
+    except OSError as e:
+        why = f"无法运行 {cmd[0]}：{e.strerror or e}"
+        TRACE["run_err"] = why
+        say(f"  ✗ {why}")
+        return 127, ""
 
 
 def dup_result(text):
@@ -142,17 +169,20 @@ def prep_claude(W):
 
 
 SECRET_RE = re.compile(r"KEY|TOKEN|SECRET|PASSW|COOKIE|CREDENTIAL|AUTH", re.I)
+# Claude Code 自身登录可能用到的「像密钥」的变量：订阅登录用 OAuth token，API 计费用 API key / auth token
+CLAUDE_KEEP = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
 
 
 def claude_env():
     """给 Claude 子进程的环境：名字像密钥的变量一律去掉，只留 Claude 自身登录所需（第三/四轮评审）。
     云凭证（AWS_*、GOOGLE_APPLICATION_CREDENTIALS）只在 Claude Code 确实走 Bedrock / Vertex 时才保留。"""
-    keep = ["ANTHROPIC_", "CLAUDE_CODE_OAUTH"]
+    keep = set(CLAUDE_KEEP)  # 精确名单（R12031105 第 4 条）：不再按 ANTHROPIC_ 前缀放行
+    prefix = ()
     if E.get("CLAUDE_CODE_USE_BEDROCK"):
-        keep.append("AWS_")
+        prefix += ("AWS_",)
     if E.get("CLAUDE_CODE_USE_VERTEX"):
-        keep.append("GOOGLE_APPLICATION_CREDENTIALS")
-    return {k: v for k, v in E.items() if not SECRET_RE.search(k) or k.startswith(tuple(keep))}
+        keep.add("GOOGLE_APPLICATION_CREDENTIALS")
+    return {k: v for k, v in E.items() if not SECRET_RE.search(k) or k in keep or k.startswith(prefix)}
 
 
 def prior_reject_rewrites(vid):
@@ -169,7 +199,8 @@ def claude_args(W, prompt, model, tools, bash):
     """--restricted：文件工具限定在工作目录（不给 --add-dir），忽略用户/项目设置，不给未点名的 Bash；
     --tools 只开列出的内建工具；Bash 只放行 finalize 一条命令；其余需要授权的一律自动拒绝。
     不放 Bash(rg:*)：rg --pre 能执行任意程序；查双链用 vault_index.txt。"""
-    budget = ["--max-budget-usd", E["V2O_CLAUDE_BUDGET"]] if E.get("V2O_CLAUDE_BUDGET") else []
+    b = E.get("V2O_CLAUDE_BUDGET", "2").strip()  # 默认每次最多 2 美元；设 off 关闭（R12031121 第 1c 条）
+    budget = [] if b.lower() in ("off", "0", "none") else ["--max-budget-usd", b]
     return ["claude", "-p", prompt, "--model", model, "--restricted", "--permission-mode", "acceptEdits",
             "--permission-prompts", "none", "--tools", ",".join(tools + ["Bash"]), *budget,
             "--allowedTools", *tools, f"Bash(python3 {SKILL}/scripts/{bash}:*)"]
@@ -178,8 +209,33 @@ def claude_args(W, prompt, model, tools, bash):
 def claude(W, prompt, model, tools, bash, tag):
     prep_claude(W)
     t0 = time.time()
-    rc, _ = run(claude_args(W, prompt, model, tools, bash), cwd=W, env=claude_env())
+    rc, _ = run(claude_args(W, prompt, model, tools, bash), cwd=W, env=claude_env(), timeout=T_CLAUDE)
     stage(tag, rc, t0)
+
+
+# ── 成本熔断：同一批（bin/v2o 导出 V2O_BATCH）连续 N 条都走到 Claude 重写 → 暂停整批 ──
+def _streak_file():
+    return f"{CACHE}/.claude_streak.json"
+
+
+def streak_get():
+    b = E.get("V2O_BATCH")
+    if not b:
+        return 0
+    try:
+        d = json.load(open(_streak_file(), encoding="utf-8"))
+        return int(d.get("n", 0)) if d.get("batch") == b else 0
+    except (OSError, ValueError, TypeError):
+        return 0
+
+
+def streak_set(n):
+    if not E.get("V2O_BATCH"):
+        return
+    try:
+        json.dump({"batch": E["V2O_BATCH"], "n": n}, open(_streak_file(), "w", encoding="utf-8"))
+    except OSError:
+        pass
 
 
 def pause(why, code):
@@ -197,13 +253,18 @@ def process(url, focus="", origin=""):
     fetch, fin, need = (("r2o_fetch.py", "r2o_finalize.py", "repomap.md") if kind == "repo"
                         else ("v2o_fetch.py", "v2o_finalize.py", "transcript.md"))
     say(f"▶ {url} " + (f"（关注：{focus}）" if focus else ""))
-    if focus and kind == "video" and not E.get("V2O_LLM_DATA_POLICY"):
-        say("  提示：关注点不会发给 hy4 网关（V2O_LLM_DATA_POLICY 未记录，第六轮 #5）；Claude 兜底时照常使用")
+    if kind == "video" and E.get("V2O_ENGINE", "hy4") != "claude":
+        policy = bool(E.get("V2O_LLM_DATA_POLICY"))
+        names = E.get("V2O_LLM_SHARE_VAULT_NAMES", "1" if policy else "0") == "1"
+        say("  外发给网关：字幕全文、标题/频道/时长等元数据" + ("、关注点" if focus and policy else "")
+            + ("、同频道已有笔记名（最多 10 个）" if names else "")
+            + ("" if policy else "；未记录数据政策（V2O_LLM_DATA_POLICY），关注点与笔记名不外发"))
     TRACE["kind"] = kind
     env = dict(E, V2O_LINK_ONLY="1" if origin == "series" else "")
     if not E.get("V2O_FORCE"):
         t0 = time.time()
-        rc, out = run(["python3", f"{SKILL}/scripts/v2o_dedupe.py", url, E.get("V2O_DEDUPE_DIR") or VAULT], env=env)
+        rc, out = run(["python3", f"{SKILL}/scripts/v2o_dedupe.py", url, E.get("V2O_DEDUPE_DIR") or VAULT], env=env,
+                      timeout=T_SHORT)
         stage("dedupe", rc, t0)
         if out.strip():
             return dup_result(out)
@@ -217,17 +278,19 @@ def process(url, focus="", origin=""):
     if os.path.exists(ff):
         os.remove(ff)
     t0 = time.time()
-    rc, out = run(["python3", f"{SKILL}/scripts/{fetch}", url, "--focus", focus, *refresh], env=dict(env, V2O_FETCH_FAIL=ff))
+    rc, out = run(["python3", f"{SKILL}/scripts/{fetch}", url, "--focus", focus, *refresh], env=dict(env, V2O_FETCH_FAIL=ff),
+                  timeout=T_FETCH)
     stage("fetch", rc, t0)
-    W = (out.strip().splitlines() or [""])[-1]
-    TRACE["W"] = W if os.path.isdir(W) else ""
-    if rc != 0 or not os.path.isfile(f"{W}/{need}"):
+    W = (out.strip().splitlines() or [""])[-1].strip()
+    TRACE["W"] = W if W and os.path.isdir(W) else ""
+    if rc != 0 or not TRACE["W"] or not os.path.isfile(f"{W}/{need}"):  # W 为空时别拼出 /transcript.md（第 4 轮）
         try:
             TRACE["fetch_fail"] = json.load(open(ff, encoding="utf-8"))
         except (OSError, ValueError):
             pass
         cls = TRACE.get("fetch_fail", {}).get("fail_class")
-        why = FETCH_WHY.get((kind, rc), f"抓取失败 rc={rc}")
+        why = FETCH_WHY.get((kind, rc), TRACE.get("run_err") or
+                            (f"抓取失败 rc={rc}" if rc else "抓取没有输出工作目录（详情见 v2o log）"))
         if kind == "video" and cls in ENV_FAIL and rc != 5:
             return pause(f"{FAIL_HINT[cls]}，属于环境故障：本条和之后的条目留在收件箱、不记失败次数；恢复后重跑",
                          runs.FETCH_CODE.get((kind, rc), "fetch_other"))
@@ -247,7 +310,8 @@ def process(url, focus="", origin=""):
         say(f"  引擎：{engine}（{E.get('V2O_LLM_MODEL') or E.get('V2O_LLM_MODELS') or LLM_MODEL}）")
         tty = "/dev/tty" if sys.stderr.isatty() else ""
         t0 = time.time()
-        lrc, _ = run([E.get("V2O_VENV_PY") or "python3", f"{SKILL}/scripts/v2o_llm.py", W], env=dict(E, V2O_TTY=tty))
+        lrc, _ = run([E.get("V2O_VENV_PY") or "python3", f"{SKILL}/scripts/v2o_llm.py", W], env=dict(E, V2O_TTY=tty),
+                     timeout=T_LLM)
         stage("hy4", lrc, t0)
         if os.path.exists(f"{W}/duplicate.txt"):
             return dup_result(open(f"{W}/duplicate.txt", encoding="utf-8").read())
@@ -257,14 +321,19 @@ def process(url, focus="", origin=""):
             return pause(f"v2o 内部错误（详情见 {LOG} 末尾），已暂停", "internal")
         if lrc == 6 and E.get("V2O_GATEWAY_DOWN", "pause") != "claude":
             return pause(f"网关不可用（{E.get('V2O_LLM_BASE', 'http://127.0.0.1:3002/v1')}），已暂停；{gateway.START_HINT}后重跑，或设 V2O_GATEWAY_DOWN=claude 改用 Claude", "gateway_down")
+        fallback_ok = {0, 1, 2, 8} | ({6} if E.get("V2O_GATEWAY_DOWN", "pause") == "claude" else set())
+        if lrc not in fallback_ok:  # 超时、命令不存在、被信号杀掉等未知退出码：不是「没出稿」，回退 Claude 也只烧额度
+            return pause(f"v2o_llm 异常退出（rc={lrc}{'：' + TRACE['run_err'] if TRACE.get('run_err') else ''}，"
+                         f"详情见 {LOG} 末尾），已暂停", "internal")
         rejected = lrc == 8
         if rejected:  # 只是这一条被网关拒绝（过长 / 审核）：不暂停整批，让 Claude 重写；失败也只记本条
             say(f"  {engine} 拒绝这一条（字幕过长或内容审核，详情见 {W}/llm_log.json）")
-            cap = int(E.get("V2O_REJECT_REWRITES", "1") or 1)
+            cap = envint("V2O_REJECT_REWRITES", 1)
             if prior_reject_rewrites(os.path.basename(W)) >= cap:  # 同一条反复被拒：不再每次都烧一次 Opus
                 return fail(f"网关拒绝这一条，Claude 已重写过 {cap} 次仍未成功，需要人工处理"
                             f"（可改 V2O_REJECT_REWRITES 放宽）", "gateway_reject")
         if lrc == 0 and os.path.exists(f"{W}/result.json"):
+            streak_set(0)
             return from_result_json(W)
         if os.path.exists(f"{W}/result.json"):
             os.remove(f"{W}/result.json")
@@ -277,11 +346,18 @@ def process(url, focus="", origin=""):
             if os.path.exists(f"{W}/duplicate.txt"):
                 return dup_result(open(f"{W}/duplicate.txt", encoding="utf-8").read())
             if os.path.exists(f"{W}/result.json"):
+                streak_set(0)
                 return from_result_json(W, engine=f"{llm_model_used(W)}+claude-{repair}-修稿", path="hy4+claude_repair")
         say(f"  {engine} 未通过（rc={lrc}，详情见 {W}/llm_log.json），回退 Claude 重写（{E.get('V2O_MODEL', 'opus')}）")
         if os.path.exists(f"{W}/result.json"):
             os.remove(f"{W}/result.json")
 
+    if kind == "video" and CLAUDE_STREAK > 0:
+        n = streak_get()
+        if n >= CLAUDE_STREAK:
+            return pause(f"本批已连续 {n} 条都要 Claude 重写（多半是网关模型或字幕有系统性问题），为控制成本已暂停；"
+                         f"看 `v2o models` 和 {LOG} 后重跑（V2O_CLAUDE_STREAK=0 关闭熔断）", "claude_streak")
+        streak_set(n + 1)
     prompt = (REPO_PROMPT if kind == "repo" else PROMPT).format(W=W, SKILL=SKILL)
     claude(W, prompt, E.get("V2O_MODEL", "opus"), ["Read", "Write", "Edit", "Glob", "Grep"], fin, "claude_rewrite")
     if os.path.exists(f"{W}/duplicate.txt"):
@@ -297,9 +373,24 @@ def main():
     if len(sys.argv) < 2:
         print(__doc__); sys.exit(2)
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    os.makedirs(CACHE, exist_ok=True)
+    try:  # 上一次的失败原因不能留给这一次（第 3 轮）
+        os.remove(f"{CACHE}/.why")
+    except OSError:
+        pass
     t0 = time.time()
     url = sys.argv[1]
-    r = process(url, sys.argv[2] if len(sys.argv) > 2 else "", sys.argv[3] if len(sys.argv) > 3 else "")
+    interrupted = False
+    try:
+        r = process(url, sys.argv[2] if len(sys.argv) > 2 else "", sys.argv[3] if len(sys.argv) > 3 else "")
+    except KeyboardInterrupt:
+        interrupted = True
+        r = Result("paused", why="被中断（Ctrl-C），本条留在收件箱", code="interrupted")
+    except Exception as e:  # 兜底：仍写运行记录和 .why，不让整批无声崩掉（R12031121 第 2 条）
+        import traceback
+        with open(LOG, "a", encoding="utf-8") as f:
+            traceback.print_exc(file=f)
+        r = Result("paused", why=f"v2o 内部错误：{type(e).__name__}: {e}（详情见 {LOG}），已暂停", code="internal")
     if E.get("V2O_RUNS", "1") != "0":  # 结构化运行记录，v2o stats 读它
         runs.record(f"{CACHE}/runs.jsonl", W=TRACE["W"], url=url, kind=TRACE["kind"], status=r.status, code=r.code,
                     path=r.path or None, stages=TRACE["stages"], secs=round(time.time() - t0, 1), source="live",
@@ -317,6 +408,8 @@ def main():
         print(r.name)
     if r.summary:
         print("  " + r.summary, file=sys.stderr)
+    if interrupted:
+        sys.exit(130)  # exit: 130
     sys.exit({"ok": 0, "dup": 10, "paused": 7}.get(r.status, 1))  # exit: 0,10,7,1
 
 

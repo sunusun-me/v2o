@@ -77,6 +77,26 @@ class Unit(unittest.TestCase):
         m.mark_model("a", "gone", "x")
         self.assertEqual(m.model_order(), ([("a", None)], []))
 
+    def test_network_errors_are_busy_not_protocol(self):  # R12031121 第 3 条
+        m = self.llm(V2O_LLM_MODELS="a")
+        W = f"{self.d}/w"; os.makedirs(f"{W}/drafts")
+
+        def boom(*a, **k):
+            raise TimeoutError("The read operation timed out")
+        m.chat = boom
+        with self.assertRaises(m.ModelDown) as c:
+            m.draft([{"role": "user", "content": "x"}], {"calls": [], "steps": []}, lambda: None, W, "s", 10, 0)
+        self.assertEqual(c.exception.kind, "busy")
+
+    def test_paid_list_broken_fails_closed(self):  # R12031121 第 1b 条
+        bad = f"{self.d}/paid.json"; open(bad, "w").write("{not json")
+        m = self.llm(V2O_LLM_MODELS="a", V2O_PAID_MODELS=bad)
+        self.assertIsNone(m.paid_models())
+        self.assertTrue(m.is_paid("deepseek-chat", None))
+        self.assertFalse(m.is_paid("x/y:free", None))
+        m = self.llm(V2O_LLM_MODELS="a")  # 未配置 = 不设闸门
+        self.assertEqual(m.paid_models(), set())
+
     def test_http_kind(self):
         m = self.llm()
         self.assertEqual(m.http_kind(FakeErr(404, ""))[0], "gone")
@@ -188,6 +208,29 @@ class Integration(unittest.TestCase):
         p, st, *_ = self.run_llm(Gateway(dead=("x",), busy=("y",)), V2O_LLM_MODELS="x,y")
         self.assertEqual(p.returncode, 6, p.stderr[-500:])
         self.assertEqual(st["y"]["down_kind"], "busy")
+
+    def test_pinned_paid_model_still_gated(self):  # R12031121 第 1a 条：固定模型也要过付费闸门
+        home = tempfile.mkdtemp(prefix="v2o-paid-"); self.addCleanup(shutil.rmtree, home, True)
+        open(f"{home}/paid.json", "w").write(json.dumps({"models": ["good"]}))
+        gw = Gateway()
+        p, *_ = self.run_llm(gw, V2O_LLM_MODEL="good", V2O_PAID_MODELS=f"{home}/paid.json",
+                             V2O_PAID_CONSENT_FILE=f"{home}/consent")
+        self.assertEqual(p.returncode, 6, p.stderr[-500:])
+        self.assertEqual(gw.calls, [])
+
+    def test_broken_paid_list_blocks_non_free(self):
+        home = tempfile.mkdtemp(prefix="v2o-paid-"); self.addCleanup(shutil.rmtree, home, True)
+        open(f"{home}/paid.json", "w").write("{broken")
+        gw = Gateway()
+        p, *_ = self.run_llm(gw, V2O_LLM_MODELS="good,ok:free", V2O_PAID_MODELS=f"{home}/paid.json",
+                             V2O_PAID_CONSENT_FILE=f"{home}/consent")
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        self.assertEqual(gw.calls[0], "ok:free")  # good 未获同意被跳过，:free 照常用
+        self.assertNotIn("good", gw.calls)
+
+    def test_no_args_prints_usage(self):  # 第 4 轮评审：原来 IndexError → 70
+        p = subprocess.run([sys.executable, f"{SKILL}/scripts/v2o_llm.py"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 2, p.stderr[-300:])
 
     def test_models_cli(self):
         gw = Gateway()

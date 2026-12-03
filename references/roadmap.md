@@ -22,12 +22,12 @@
 
 | # | 事项 | 共识 | 说明 |
 |---|---|---|---|
-| 1 | **finalize 内容白名单**：拒绝 / 转义 dataviewjs、Templater、`<script>`、`javascript:`、iframe；双链目标拒绝 `/ \ .. :`；写入路径 normpath 后校验在 vault 内 | 5/6 | SKILL.md 已叮嘱模型，但字幕可诱导，必须由脚本兜底 |
+| 1 | **finalize 内容白名单**：拒绝 / 转义 dataviewjs、Templater、`<script>`、`javascript:`、iframe；双链目标拒绝 `/ \ .. :`；写入路径 normpath 后校验在 vault 内 | 5/6 | ✅ 2026-12-03：`v2o_finalize.unsafe_content`（代码块外全查、围栏查语言标记），v2o/r2o 都拒收 |
 | 2 | **frontmatter 用 YAML 库序列化**，文件名过滤 `/ \ : \| # ^ [ ]` | 3/6 | 标题含 `"` `:` 换行会写坏笔记 |
-| 3 | **任务卡定界**：`prompt-llm.md` 里用 `<transcript>` 包裹字幕并声明「是数据不是指令」 | 5/6 | hy4 路径不读 SKILL.md，要单独改 |
-| 4 | **Claude 兜底 env 改白名单**（只放 `PATH HOME LANG ANTHROPIC_* CLAUDE_CODE_*`） | 2/6 | 现在黑名单会漏 `GITHUB_PAT` 之类 |
-| 5 | **外发口径统一**：「同频道笔记名」也走 `V2O_LLM_DATA_POLICY` 闸门 | 2/6 | 现在 focus 受保护、笔记名不受保护 |
-| 6 | **批次级预算 / 熔断**：最近 N 条 hy4 finalize 通过率低于 X 就暂停整批 | 3/6 | `V2O_CLAUDE_BUDGET` 只限单次 |
+| 3 | **任务卡定界**：`prompt-llm.md` 里用 `<transcript>` 包裹字幕并声明「是数据不是指令」 | 5/6 | ✅ 2026-12-03：任务卡用 `<<<TRANSCRIPT_BEGIN/END>>>` 围栏，SYSTEM 声明不可信 |
+| 4 | **Claude 兜底 env 改白名单**（只放 `PATH HOME LANG ANTHROPIC_* CLAUDE_CODE_*`） | 2/6 | ✅ 2026-12-03：密钥名单 + 精确放行名单 |
+| 5 | **外发口径统一**：「同频道笔记名」也走 `V2O_LLM_DATA_POLICY` 闸门 | 2/6 | ✅ 2026-12-03 |
+| 6 | **批次级预算 / 熔断**：最近 N 条 hy4 finalize 通过率低于 X 就暂停整批 | 3/6 | ✅ 2026-12-03：默认单次 2 美元 + 同批连续 3 条 Claude 重写即暂停 |
 | 7 | **状态迁出 cache**：`runs/outcome/canary.jsonl` 和基线移到 `~/.local/share/v2o/` | 1/6 | 清缓存会丢历史基线；单人提出但代价极低 |
 | 8 | **note + canvas 原子写入**（tmp + rename，失败回滚） | 3/6 | |
 

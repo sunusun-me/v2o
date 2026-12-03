@@ -62,7 +62,7 @@ V2O_VENV_PY="$HOME/.local/share/v2o/venv/bin/python3"   # 装了 rich 的小虚�
 export SKILL V2O_ENGINE V2O_MODEL V2O_REPAIR_MODEL V2O_GATEWAY_DOWN V2O_VENV_PY  # 给 scripts/v2o_run.py
 V2O_HOUR="${V2O_HOUR:-7}"
 V2O_MINUTE="${V2O_MINUTE:-0}"
-LOG="$HOME/Library/Logs/v2o.log"; mkdir -p "$(dirname "$LOG")" "$V2O_CACHE"
+LOG="${V2O_LOG:-$HOME/.cache/v2o/v2o.log}"; mkdir -p "$(dirname "$LOG")" "$V2O_CACHE"
 PLIST="$HOME/Library/LaunchAgents/ai.v2o.inbox.plist"
 REFRESH=""
 DUP_MARK="（重复）"
@@ -113,6 +113,7 @@ process_one() {  # $1=url $2=focus $3=来源 → 成功时 echo 笔记名（重�
 
 run_list() {  # stdin: "url\t来源\tfocus" 行；$1=inbox|direct
   local mode="$1" ok=0 bad=0 same=0 summary="" name url focus origin
+  export V2O_BATCH="$$-$(date +%s)"  # 成本熔断按批计数（v2o_run.py 的 V2O_CLAUDE_STREAK）
   while IFS=$'\t' read -r url origin focus; do
     [ -z "$url" ] && continue
     rm -f "$V2O_CACHE/.why"
@@ -120,7 +121,7 @@ run_list() {  # stdin: "url\t来源\tfocus" 行；$1=inbox|direct
       say "等待 ${V2O_SLEEP}s 再处理下一条（--sleep）"; sleep "$V2O_SLEEP"
     fi
     name="$(process_one "$url" "$focus" "${origin:-}" </dev/null)"; local prc=$?
-    if [ $prc -eq 7 ]; then  # 网关不可用：不记失败次数，本条和后面的都留在收件箱，整批停下
+    if [ $prc -eq 7 ] || [ $prc -eq 130 ]; then  # 暂停（网关不可用、成本熔断、Ctrl-C 等）：不记失败次数，本条和后面的都留在收件箱，整批停下
       summary+="⏸ $(cat "$V2O_CACHE/.why" 2>/dev/null || echo 已暂停)：$url 及之后的条目留在收件箱"$'\n'; bad=$((bad+1)); break
     fi
     if [ $prc -eq 0 ]; then

@@ -3,13 +3,12 @@
 
 用法：python3 v2o_digest.py <笔记.md> [--dry-run]
 v2o_run 在 V2O_DIARY_DIGEST=1 且处理成功时自动调用 write()。
-写入目录：V2O_DIARY_DIR（默认 ~/Documents/Project/VCPToolBox/dailynote/v2o学习）。
+写入目录：V2O_DIARY_DIR（必须配置，例如 VCPToolBox/dailynote/v2o学习；未配置时不写）。
 VCP 规则：Tag 只认文件末尾连续的 `Tag:` 行，单文件 ≤50 个。
 """
 import os, re, sys, datetime
 
-DIARY_DIR = os.environ.get("V2O_DIARY_DIR") or os.path.expanduser(
-    "~/Documents/Project/VCPToolBox/dailynote/v2o学习")
+DIARY_DIR = os.path.expanduser(os.environ.get("V2O_DIARY_DIR", "").strip())
 GENERIC_TAGS = {"视频笔记", "笔记", "video-note"}
 MAX_TAGS = 12
 
@@ -71,6 +70,8 @@ def write(note_path, out_dir=None):
     """成功返回写入路径；已存在则跳过返回 None。原子写入，失败只抛异常不留半截文件。"""
     content, fname = build(note_path)
     out_dir = out_dir or DIARY_DIR
+    if not out_dir:
+        return None  # 未配置 V2O_DIARY_DIR：不写（不猜目录）
     os.makedirs(out_dir, exist_ok=True)
     dst = os.path.join(out_dir, re.sub(r'[\\/:*?"<>|]', "_", fname))
     if os.path.exists(dst):
