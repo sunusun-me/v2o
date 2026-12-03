@@ -185,5 +185,72 @@ class EvidenceFunc(unittest.TestCase):
         self.assertTrue(any("no_such_func" in b for b in bad))
 
 
+PAGE = """New Chat
+Leaderboard
+Today
+你是一位资深的软件工程评审，评审一个开源命令行工具 v2o。（侧栏里的会话标题，被截断）
+
+Terms of Use
+你是一位资深的软件工程评审，评审一个开源命令行工具 v2o。下面附有它的 README
+left-model-1
+
+总评
+左边的总评。
+
+评分
+维度\t分数\t依据
+正确性与健壮性\t4\tscripts/v2o_run.py:claude_env()
+最值得改的 5 件事
+左一：加白名单
+左二：写 Quickstart
+需要作者确认
+是否串行？
+
+right-model-2.5-high
+
+
+
+Thought for 12 seconds
+
+先想想。总评
+这是思考里的草稿，不该进存档。
+总评
+右边的总评。
+
+评分
+维度\t分数\t依据
+测试\t3\ttests/
+最值得改的 5 件事
+右一：去重
+你是一位资深的软件工程评审，评审一个开源命令行工具 v2o。下面附有它的 README（题目全文再次出现）
+## 总评
+"""
+
+
+class Page(unittest.TestCase):
+    """Arena 整页复制：自动切出两份回答与模型名、去掉思考过程、还原 markdown（2026-12-03 曾因手工复制把 A/B 贴反）"""
+    def test_parse_page(self):
+        P = R.parse_page(PAGE)
+        self.assertEqual([m for m, _, _ in P], ["left-model-1", "right-model-2.5-high"])
+        left, right = P[0][1], P[1][1]
+        self.assertIn("左边的总评", left); self.assertNotIn("右边", left)
+        self.assertIn("右边的总评", right); self.assertNotIn("草稿", right)
+        self.assertEqual(P[1][2], "已去掉思考过程")
+        self.assertEqual(R.scores(left), [4.0])
+        self.assertEqual(len(R.suggestions(left)), 2)
+        self.assertNotIn("题目全文", right)
+
+    def test_save_from_page(self):
+        d = tempfile.mkdtemp(prefix="v2o-review-page-"); self.addCleanup(shutil.rmtree, d, True)
+        open(f"{d}/page.txt", "w").write(PAGE)
+        os.environ["V2O_REVIEW_DIR"] = f"{d}/r"; self.addCleanup(os.environ.pop, "V2O_REVIEW_DIR", None)
+        rc, out = run(R.main, ["save", "--page", f"{d}/page.txt", "--vote", "A", "--date", "2026-12-03"])
+        row = json.loads(open(f"{d}/r/reviews.jsonl").read().splitlines()[-1])
+        self.assertEqual((row["model_a"], row["model_b"], row["winner"]), ("left-model-1", "right-model-2.5-high", "left-model-1"))
+
+    def test_unrecognized_page(self):
+        self.assertEqual(R.parse_page("随便一段文字\nfoo\nbar"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

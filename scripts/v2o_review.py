@@ -8,7 +8,8 @@
       拼好「评审提示词 + README + SKILL.md + 核心脚本」，脱敏（本机路径→~/，密钥/cookie→[已脱敏]），
       超长按文件截断，复制到剪贴板，同时存一份到 $V2O_CACHE/review/。到 Arena 的 Battle 里粘贴即可。
   v2o review save  [--a 文件 --b 文件] [--model-a 名 --model-b 名] [--vote A|B|tie|bad]
-      投完票、模型名揭晓之后运行。不给 --a/--b 就依次要 A、B 两份评审：直接粘贴进终端（自动收完），或复制后按回车读剪贴板。
+      投完票、模型名揭晓之后运行。默认：在对战页 Cmd+A、Cmd+C 复制整页 → 回车，自动切出 A/B 两份评审和模型名
+      （去掉推理模型的思考过程），你只需选投票；认不出整页时退回分别粘贴。--page 文件 / --a --b 文件 用于脚本调用。
       存成 <评审目录>/v2o-arena-日期.md，追加一行台账 reviews.jsonl；设置了 V2O_REVIEW_INBOX 时，
       把胜方（平局则双方）的「最值得改的 5 件事」写成一张给 Kerr 的工单卡放进那个目录。
   v2o review stats
@@ -174,6 +175,67 @@ def evidence(text):
     return ok, len(seen), bad
 
 
+HEADINGS = ("总评", "评分", "最值得改的 5 件事", "最值得改的5件事", "应该保留的设计", "需要作者确认")
+MODEL_LINE = re.compile(r"^[a-z0-9][a-z0-9._:/-]{2,63}$")
+
+
+def _page_md(lines):
+    """Arena 整页复制出来的纯文本 → 还原成 markdown：小标题加 ##，Tab 表格转 | 表，「最值得改」逐行编号"""
+    out, sec, n = [], "", 0
+    for l in lines:
+        t = l.strip()
+        h = t.lstrip("#").strip()
+        if h in HEADINGS:
+            sec, n = h, 0
+            out += ["", f"## {h}"]; continue
+        if "\t" in l and sec == "评分":
+            cells = [c.strip() for c in l.split("\t")]
+            out.append("| " + " | ".join(cells) + " |")
+            if cells[0] == "维度":
+                out.append("|" + "---|" * len(cells))
+            continue
+        if sec.startswith("最值得改") and t and not re.match(r"^\d+[.、)）]", t):
+            n += 1; out.append(f"{n}. {t}"); continue
+        if sec in ("应该保留的设计", "需要作者确认") and t and not t.startswith(("-", "*")):
+            out.append(f"- {t}"); continue
+        out.append(l.rstrip())
+    return "\n".join(out).strip() + "\n"
+
+
+def parse_page(text):
+    """从 Arena 对战页整页文本里切出两份回答：返回 [(模型名, 评审 markdown, 说明)]；认不出返回 []。
+    结构（2026-12 实测）：题目首行 → 模型名一行 → 回答 → 模型名一行 → 回答 → 题目全文再次出现。
+    推理模型的回答前有「Thought for N seconds」+ 思考过程，正式回答从最后一个「总评」开始。"""
+    prompt_head = _rd(PROMPT).strip().splitlines()[0][:30] if os.path.exists(PROMPT) else "你是一位资深的软件工程评审"
+    L = text.replace("\r", "").splitlines()
+    starts = [i for i, l in enumerate(L) if l.strip().startswith(prompt_head)]
+    for st in starts:
+        names = []
+        j = st + 1
+        while j < len(L) and len(names) < 2:
+            t = L[j].strip()
+            if MODEL_LINE.match(t) and (not names or j > names[-1] + 3):
+                names.append(j)
+            elif names and t.startswith(prompt_head):
+                break
+            j += 1
+        if len(names) < 2:
+            continue
+        end = next((k for k in range(names[1] + 1, len(L)) if L[k].strip().startswith(prompt_head)), len(L))
+        out = []
+        for a, b in ((names[0], names[1]), (names[1], end)):
+            block = L[a + 1:b]
+            note = ""
+            if any(re.match(r"^Thought for ", x.strip()) for x in block):
+                heads = [k for k, x in enumerate(block) if x.strip().lstrip("#").strip() == "总评"]
+                if heads:
+                    note = "已去掉思考过程"
+                    block = block[heads[-1]:]
+            out.append((L[a].strip(), _page_md(block), note))
+        return out
+    return []
+
+
 def ask(prompt, choices=None):
     while True:
         v = input(prompt).strip()
@@ -216,8 +278,24 @@ def read_block(label, stream=None, wait=0.8):
 
 
 def cmd_save(a):
-    A = _rd(a.a) if a.a else read_block("模型 A 的评审")
-    B = _rd(a.b) if a.b else read_block("模型 B 的评审")
+    page = None
+    if a.page:
+        page = parse_page(_rd(a.page))
+        if not page:
+            sys.exit("v2o review: --page 里认不出对战结构（题目 + 两个模型名）")
+    elif not (a.a or a.b):
+        input("在 Arena 对战页揭晓模型名后按 Cmd+A、Cmd+C 复制整页，然后回车（认不出整页就改为分别粘贴两份）：")
+        page = parse_page(clip_paste()) or None
+        if not page:
+            print("剪贴板里认不出整页对战结构，改为分别粘贴")
+    if page:
+        (ma0, A, na), (mb0, B, nb) = page
+        a.model_a, a.model_b = a.model_a or ma0, a.model_b or mb0
+        print(f"  A = {ma0}（{len(A.splitlines())} 行{'，' + na if na else ''}）")
+        print(f"  B = {mb0}（{len(B.splitlines())} 行{'，' + nb if nb else ''}）")
+    else:
+        A = _rd(a.a) if a.a else read_block("模型 A 的评审")
+        B = _rd(a.b) if a.b else read_block("模型 B 的评审")
     if A.strip() == B.strip():
         sys.exit("v2o review: A 和 B 的内容一样（是不是忘了复制第二份？）")
     ma = a.model_a or ask("模型 A 是（揭晓后的名字）：")
@@ -314,7 +392,7 @@ def main(argv=None):
     p = sub.add_parser("pack"); p.add_argument("--extra"); p.add_argument("--max-chars", type=int, default=MAX_CHARS)
     p.add_argument("--no-clip", action="store_true")
     s = sub.add_parser("save")
-    for k in ("--a", "--b", "--model-a", "--model-b", "--vote", "--date"):
+    for k in ("--a", "--b", "--model-a", "--model-b", "--vote", "--date", "--page"):
         s.add_argument(k)
     sub.add_parser("stats")
     a = ap.parse_args(argv)
