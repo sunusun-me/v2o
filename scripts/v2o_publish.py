@@ -57,7 +57,9 @@ def run(cmd, cwd=None, check=True, **kw):
 
 
 def skipped(name):
-    return name in SKIP or name.endswith(".pyc")
+    # 本机备份（x.bak、x.bak-20261201、x.orig、x~）永不发布
+    return (name in SKIP or name.endswith(".pyc")
+            or re.search(r"\.(bak|orig)(-[\w.-]*)?$|~$", name) is not None)
 
 
 def allowed(rel):
@@ -158,8 +160,10 @@ def run_tests(dst):
     for t in tests:
         why = ""
         try:
+            # 测试要在「出厂默认」下跑：去掉本机 config.sh 导出的 V2O_* 开关，否则本机配置（如 V2O_LLM_EXTEND_ROLE）会污染断言
+            clean = {k: v for k, v in os.environ.items() if not k.startswith("V2O_")}
             p = subprocess.run([sys.executable, "-I", f"tests/{t}"], cwd=dst, capture_output=True, text=True,
-                               timeout=TEST_TIMEOUT)
+                               timeout=TEST_TIMEOUT, env=clean)
             out = p.stdout + p.stderr
             m = re.findall(r"^Ran (\d+) tests? in", out, re.M)
             ran = int(m[-1]) if m else 0

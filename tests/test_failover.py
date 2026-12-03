@@ -1,4 +1,7 @@
 """模型链自动降级：失效的模型降到链尾并冷却、记录状态，自动换下一个；固定模型时不重排。不联网、不花额度。"""
+import os as _os
+for _k in [k for k in _os.environ if k.startswith("V2O_")]:  # 测试在出厂默认下跑，不受本机 config.sh 影响
+    _os.environ.pop(_k)
 import http.server, importlib, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest, urllib.error
 
 HERE = os.path.dirname(os.path.abspath(__file__))

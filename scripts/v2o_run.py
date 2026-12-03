@@ -27,6 +27,7 @@ LOG = E.get("V2O_LOG") or os.path.expanduser("~/Library/Logs/v2o.log")
 CACHE = E.get("V2O_CACHE") or os.path.expanduser("~/.cache/v2o")
 VAULT = E.get("V2O_VAULT", "")
 LLM_MODEL = E.get("V2O_LLM_MODEL", "tencent/hy4-flash:free")
+DIARY_DIGEST = E.get("V2O_DIARY_DIGEST", "0") == "1"  # 学习日记摘要开关，默认关
 
 PROMPT = """使用 video-to-obsidian skill 的「提炼」流程处理这个视频（skill 说明的只读副本在 {W}/_skill/SKILL.md）。
 工作目录：{W}（ctx.json 是元数据，transcript.md 是清洗好的带时间戳字幕）。
@@ -305,6 +306,11 @@ def main():
                     **TRACE.get("fetch_fail", {}))
     if r.status == "ok" and TRACE["kind"] == "video" and TRACE["W"] and E.get("V2O_RUNS", "1") != "0":
         outcome.snap(TRACE["W"])  # 结果信号：留写入时的快照，之后看你有没有改 / 删 / 复习
+    if r.status == "ok" and TRACE["kind"] == "video" and DIARY_DIGEST and r.name and VAULT:
+        try:  # 学习日记摘要（VCP 热记忆）；失败只记日志，不影响主流程
+            import v2o_digest; say(f"日记摘要 → {v2o_digest.write(os.path.join(VAULT, r.name + '.md'))}")
+        except Exception as e:
+            say(f"日记摘要失败（不影响笔记）：{e}")
     if r.why:
         open(f"{CACHE}/.why", "w", encoding="utf-8").write(r.why + "\n")
     if r.name:

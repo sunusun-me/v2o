@@ -9,6 +9,7 @@
 一行记录的字段：ts id url kind status code path stages[{stage,rc,s}] secs
   sub{kind,lang} duration_sec transcript_chars ytdlp model
   draft{kp,chars,over,under,ground,coverage} revise{result,guard} fix_rounds tokens_out source
+  r429 r429_wait_s llm_s（2026-12-02 加：限流次数、限流等待秒数、模型调用总耗时，夜间吞吐调参用）
 code 是枚举，未覆盖到的失败一律记 unknown——它的占比就是「不了解的失败」的比例。
 """
 import collections, glob, json, os, re, statistics, subprocess, sys, time
@@ -38,10 +39,15 @@ def ytdlp_version():
 
 def from_llm_log(L):
     """从 v2o_llm 的 llm_log.json 抽出可统计的字段。"""
-    out = {"model": None, "draft": None, "revise": None, "fix_rounds": 0, "tokens_out": 0, "llm_note": None}
+    out = {"model": None, "draft": None, "revise": None, "fix_rounds": 0, "tokens_out": 0, "llm_note": None,
+           "r429": 0, "r429_wait_s": 0, "llm_s": 0}
     for c in L.get("calls", []):
         out["model"] = c.get("model") or out["model"]
         out["tokens_out"] += ((c.get("usage") or {}).get("completion_tokens") or 0)
+        if "retry_429" in c:
+            out["r429"] += 1
+            out["r429_wait_s"] += c.get("wait_s") or 0
+        out["llm_s"] = round(out["llm_s"] + (c.get("elapsed_s") or 0), 1)
     for s in L.get("steps", []):
         if isinstance(s, dict):
             if "draft_lint" in s and isinstance(s.get("stats"), dict):
@@ -153,11 +159,40 @@ def stats(rows):
     rv = collections.Counter((r.get("revise") or {}).get("result") for r in rows if r.get("revise"))
     if rv:
         out.append("\n修订：" + "，".join(f"{k} {n}" for k, n in rv.items()))
+    out += throughput(live)
     out += drift(ok)
     models = collections.Counter(r.get("model") for r in rows if r.get("model"))
     if len(models) > 1:
         out.append("\n网关返回的模型：" + "，".join(f"{k} {n}" for k, n in models.most_common()))
     return "\n".join(out)
+
+
+NIGHT_HOURS = float(os.environ.get("V2O_NIGHT_HOURS", "8"))
+
+
+def throughput(live):
+    """夜间吞吐（2026-12-02）：每条耗时、每分钟视频耗时、限流，换算一晚能跑多少条。只看实跑。"""
+    rows = [r for r in live if r.get("secs") and r.get("code") == "ok"]  # 失败/重复几秒就结束，会把平均值拉低
+    if not rows:
+        return []
+    out = [f"\n吞吐（实跑成功的 {len(rows)} 条；失败/重复 {sum(1 for r in live if r.get('code') != 'ok')} 条不计）："]
+    secs = [r["secs"] for r in rows]
+    med, avg = statistics.median(secs), statistics.mean(secs)
+    out.append(f"  每条耗时：中位 {med / 60:.1f} 分钟，平均 {avg / 60:.1f} 分钟，最快 {min(secs) / 60:.1f}，最慢 {max(secs) / 60:.1f}（{len(rows)} 条）")
+    dur = [r for r in rows if r.get("duration_sec")]
+    if dur:
+        ratio = sum(r["secs"] for r in dur) / (sum(r["duration_sec"] for r in dur) / 60)
+        vmin = statistics.median(r["duration_sec"] / 60 for r in dur)
+        out.append(f"  每 1 分钟视频耗时 {ratio:.1f} 秒（{len(dur)} 条有时长；视频中位长度 {vmin:.0f} 分钟）")
+    out.append(f"  按平均耗时，{NIGHT_HOURS:g} 小时约能跑 {int(NIGHT_HOURS * 3600 / avg)} 条（串行；不含站点限流停顿）")
+    hit = [r for r in rows if r.get("r429")]
+    if any("r429" in r for r in rows):
+        wait = sum(r.get("r429_wait_s") or 0 for r in rows)
+        out.append(f"  模型限流 429：{len(hit)} 条遇到，共 {sum(r['r429'] for r in hit)} 次，累计等待 {wait / 60:.1f} 分钟")
+        bym = collections.Counter(r.get("model") or "?" for r in hit)
+        if bym:
+            out.append("    按模型：" + "，".join(f"{k} {n}" for k, n in bym.most_common()))
+    return out
 
 
 DRIFT_BUCKETS = ((0, 30, "<30 分钟"), (30, 90, "30–90 分钟"), (90, 10 ** 6, "≥90 分钟"))

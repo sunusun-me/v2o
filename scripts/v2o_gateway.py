@@ -16,6 +16,9 @@
   V2O_GATEWAY_DIR   new-api 所在目录，默认 ~/Documents/Project/new-api（里面有 ./new-api 可执行文件）
   V2O_GATEWAY_JOB   detached-run 的任务名，默认 new-api
   V2O_DETACHED_RUN  默认 ~/.agents/bin/detached-run
+  V2O_VCP           默认 ~/bin/vcp。存在时网关一律交给 vcp 管（2026-12-01）：start = `vcp restart new-api`，
+                    stop 遇到 vcp 托管的网关不动它（用 vcp down）。这样 3002 只有一个主人，不会两边各起一个
+  V2O_VCP_PIDFILE   默认 ~/Documents/Project/VCPToolBox/.vcp-run/new-api.pid
 """
 import json
 import os
@@ -30,7 +33,19 @@ BASE = os.environ.get("V2O_LLM_BASE", "http://127.0.0.1:3002/v1").rstrip("/")
 DIR = os.path.expanduser(os.environ.get("V2O_GATEWAY_DIR", "~/Documents/Project/new-api"))
 JOB = os.environ.get("V2O_GATEWAY_JOB", "new-api")
 DR = os.path.expanduser(os.environ.get("V2O_DETACHED_RUN", "~/.agents/bin/detached-run"))
+VCP = os.path.expanduser(os.environ.get("V2O_VCP", "~/bin/vcp"))
+VCP_PID = os.path.expanduser(os.environ.get("V2O_VCP_PIDFILE", "~/Documents/Project/VCPToolBox/.vcp-run/new-api.pid"))
 START_HINT = "在 Terminal.app 里运行 `v2o gateway start` 拉起网关"
+
+
+def vcp_managed():
+    """vcp 的 pid 文件存在且进程还活着 → 这个网关归 vcp 管。"""
+    try:
+        with open(VCP_PID) as f:
+            os.kill(int(f.read().strip()), 0)
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def root(base=BASE):
@@ -74,10 +89,18 @@ def status():
 
 
 def stop(wait=15):
+    if vcp_managed():
+        print("网关由 vcp 托管（vcp up / vcp down），v2o 不动它")
+        return 0
     if subprocess.run(["tmux", "has-session", "-t", f"=job-{JOB}"], capture_output=True).returncode != 0:
         print(f"没有 detached-run 任务 {JOB} 在运行（别处起的网关不归 v2o 管，不动）")
         return 0
-    subprocess.run(["tmux", "send-keys", "-t", f"=job-{JOB}", "C-c"])
+    # 「=名字」精确匹配会话；send-keys 要的是窗格，必须写成「=名字:」，否则报 can't find pane（2026-11-30 实测）
+    r = subprocess.run(["tmux", "send-keys", "-t", f"=job-{JOB}:", "C-c"], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"没能给 detached-run 任务 {JOB} 发 Ctrl-C：{(r.stderr or r.stdout).strip()}；看 `{DR} status {JOB}`",
+              file=sys.stderr)
+        return 1
     for _ in range(wait):
         time.sleep(1)
         if not alive(timeout=1):
@@ -91,6 +114,16 @@ def start(wait=30):
     if alive():
         print(f"网关已在线（{root()}），不用启动")
         return 0
+    if os.access(VCP, os.X_OK):
+        print("交给 vcp 拉起网关：vcp restart new-api")
+        p = subprocess.run([VCP, "restart", "new-api"])
+        for _ in range(wait):
+            if alive(timeout=2):
+                print(f"网关已上线（{root()}，由 vcp 托管）")
+                return 0
+            time.sleep(1)
+        print(f"{wait} 秒内网关没上线（vcp 退出码 {p.returncode}）；看 vcp logs new-api", file=sys.stderr)
+        return 6
     exe = os.path.join(DIR, "new-api")
     if not os.access(exe, os.X_OK):
         print(f"找不到网关程序 {exe}；在 ~/.config/v2o/config.sh 设 V2O_GATEWAY_DIR", file=sys.stderr)

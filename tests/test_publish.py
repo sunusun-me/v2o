@@ -238,5 +238,17 @@ class Publish(unittest.TestCase):
         self.assertEqual(self.pub("--nope").returncode, 2)
 
 
+
+class SkipBackups(unittest.TestCase):
+    """本机备份文件（.bak、.bak-日期、.orig、~）永不发布；正常文件不误伤（2026-12-03 发现 .bak-* 会被白名单目录带出去）"""
+    def test_skipped(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("v2o_publish", SCRIPT_SRC)
+        m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+        for n in ("v2o_llm.py.bak-paidgate-20261201", "SKILL.md.bak", "a.py.orig", "x~", "m.pyc", "__pycache__"):
+            self.assertTrue(m.skipped(n), n)
+        for n in ("v2o_llm.py", "backup.md", "bake.py", "notes.bakery.md", "README.md"):
+            self.assertFalse(m.skipped(n), n)
+
 if __name__ == "__main__":
     unittest.main()

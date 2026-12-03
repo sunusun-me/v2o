@@ -17,8 +17,7 @@
   V2O_LLM_MODEL     默认 tencent/hy4-flash:free；设了就固定只用它（评测、canary），不做自动切换
   V2O_LLM_MODELS    模型链，逗号分隔、按优先级；可写「模型名@上下文token数」。失效的模型自动降到链尾并冷却，
                     状态记在 V2O_LLM_MODEL_STATE（默认 ~/.config/v2o/models.json）；查看：v2o models
-  V2O_LLM_KEY       网关 key；未设时读 V2O_LLM_KEY_FILE（默认 ~/.config/v2o/llm.key），
-                    再回退到 VCPToolBox/config.env 的 API_Key
+  V2O_LLM_KEY       网关 key；未设时读 V2O_LLM_KEY_FILE（默认 ~/.config/v2o/llm.key）
   V2O_LLM_MAX_TOKENS 默认 32000（hy4 有隐藏推理，16000 会截断；正常起草 1.6–2.4 万，
                      偶发推理失控会一直写到上限，设 32000 让失控更快结束并重试）
   V2O_LLM_FIX_ROUNDS finalize 修错轮数，默认 2
@@ -63,6 +62,86 @@ REASONING = os.environ.get("V2O_LLM_REASONING", "none")  # A/B（30 次实跑）
 PINNED = bool(os.environ.get("V2O_LLM_MODEL"))
 CHAIN_SPEC = [MODEL] if PINNED or not os.environ.get("V2O_LLM_MODELS") else \
     [x.strip() for x in os.environ["V2O_LLM_MODELS"].split(",") if x.strip()]
+
+# ── 与 vcp bench 共用模型判断（2026-12-01）────────────────────────
+# ① 健康：vcp bench 最近一次全量结果里「不可用」的模型，降到链尾（不删除；结果超过 3 天不采信）
+# ② 扩展（可选）：V2O_LLM_EXTEND_ROLE=VCPRoleGeneral 时，把 VCP 角色预设里的模型接到链尾当兜底
+BENCH_RESULTS = os.path.expanduser(os.environ.get(
+    "V2O_BENCH_RESULTS", "~/Documents/Project/model-bench/results/latest.json"))
+BENCH_MAX_AGE = envnum("V2O_BENCH_MAX_AGE", "259200")
+VCP_ROUTER = os.path.expanduser(os.environ.get(
+    "V2O_VCP_ROUTER", "~/Documents/Project/VCPToolBox/SemanticModelRouter.json"))
+
+
+def bench_down():
+    """→ {模型: 原因}：vcp bench 判定不可用的模型。文件缺失、过旧、格式不对都当作没有信息。"""
+    try:
+        if time.time() - os.path.getmtime(BENCH_RESULTS) > BENCH_MAX_AGE:
+            return {}
+        with open(BENCH_RESULTS, encoding="utf-8") as f:
+            res = json.load(f).get("results", [])
+        return {r["model"]: (r.get("error") or "")[:80] for r in res if not r.get("available")}
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return {}
+
+
+def role_models(role):
+    try:
+        with open(VCP_ROUTER, encoding="utf-8") as f:
+            p = json.load(f).get("presets", {}).get(role) or {}
+        return [m for m in [p.get("defaultModel")] + list(p.get("fallbackModels", [])) if m]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+# ③ 付费闸门（2026-12-01）：paid-models.json 里的模型（DeepSeek 官方等真花钱的）只做最后兜底，
+#    用之前必须同意：终端里 y/N 询问，同意后 30 分钟内不再问（与 VCP 一致）；无人值守时跳过。
+#    V2O_ALLOW_PAID=1 预先同意；=0 一律不用。
+PAID_FILE = os.path.expanduser(os.environ.get(
+    "V2O_PAID_MODELS", "~/Documents/Project/model-bench/paid-models.json"))
+PAID_CONSENT = os.path.expanduser(os.environ.get("V2O_PAID_CONSENT_FILE", "~/.config/v2o/paid-consent"))
+PAID_TTL = envnum("V2O_PAID_CONSENT_MINUTES", "30") * 60
+
+
+def paid_models():
+    try:
+        with open(PAID_FILE, encoding="utf-8") as f:
+            return set(json.load(f).get("models", []))
+    except (OSError, ValueError, AttributeError):
+        return set()
+
+
+def paid_ok(name, tried):
+    """→ 是否允许这次用付费模型 name。"""
+    flag = os.environ.get("V2O_ALLOW_PAID")
+    if flag in ("0", "1"):
+        return flag == "1"
+    try:
+        if time.time() - os.path.getmtime(PAID_CONSENT) < PAID_TTL:
+            return True
+    except OSError:
+        pass
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        return False
+    fails = "、".join(t["model"] for t in tried) or "无"
+    sys.stderr.write(f"\n  ⚠️ 免费模型都没成功（{fails}）。下一个是付费模型 {name}（按量计费）。\n"
+                     f"     使用付费模型继续？{int(PAID_TTL // 60)} 分钟内不再询问 [y/N] ")
+    sys.stderr.flush()
+    try:
+        ans = input().strip().lower()
+    except EOFError:
+        ans = ""
+    if ans in ("y", "yes", "同意"):
+        os.makedirs(os.path.dirname(PAID_CONSENT), exist_ok=True)
+        with open(PAID_CONSENT, "w") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S"))
+        return True
+    return False
+
+
+if not PINNED and os.environ.get("V2O_LLM_EXTEND_ROLE"):
+    _have = {x.partition("@")[0] for x in CHAIN_SPEC}
+    CHAIN_SPEC = CHAIN_SPEC + [m for m in role_models(os.environ["V2O_LLM_EXTEND_ROLE"]) if m not in _have]
 MODEL_STATE = os.path.expanduser(os.environ.get("V2O_LLM_MODEL_STATE", "~/.config/v2o/models.json"))
 COOL = {"gone": envnum("V2O_LLM_COOL_GONE", "604800"),        # 下架 / 免费期结束 / 不在套餐：7 天后再回原位
         "busy": envnum("V2O_LLM_COOL_BUSY", "3600"),          # 限流退避后仍失败、上游 5xx：1 小时
@@ -122,10 +201,13 @@ def model_order():
     if PINNED:
         return chain, []
     st, now, healthy, cooled = load_models(), time.time(), [], []
+    bdown = bench_down()
     for i, (name, lim) in enumerate(chain):
         m = st.get(name, {})
         if m.get("down_until", 0) > now:
             cooled.append((m["down_until"], i, name, lim, m.get("down_kind") or "busy"))
+        elif name in bdown:
+            cooled.append((now, i, name, lim, "bench"))
         else:
             healthy.append((name, lim))
     cooled.sort()
@@ -204,11 +286,8 @@ def api_key():
     f = os.path.expanduser(os.environ.get("V2O_LLM_KEY_FILE", "~/.config/v2o/llm.key"))
     if os.path.exists(f):
         return open(f).read().strip()
-    env = os.path.expanduser("~/Documents/Project/VCPToolBox/config.env")
-    m = re.search(r"^API_Key=(.*)$", open(env).read(), re.M) if os.path.exists(env) else None
-    if not m:
-        raise ConfigError("找不到网关 key（V2O_LLM_KEY / V2O_LLM_KEY_FILE / ~/.config/v2o/llm.key）")
-    return m[1].strip().strip('"')
+    # 不再回退读 VCPToolBox/config.env：上游已把 API_Key 移进 VCPSafe 保险库，且那是本机写死的路径
+    raise ConfigError("找不到网关 key（V2O_LLM_KEY / V2O_LLM_KEY_FILE / ~/.config/v2o/llm.key）")
 
 
 def chat(messages, log, st=None, think=True):
@@ -587,9 +666,17 @@ def main():
     log["chain"] = [n for n, _ in order]
     if cooled:
         log["demoted"] = [{"model": n, "kind": k, "left_s": t} for n, k, t in cooled]
-        ui.line("  · 已降级到链尾：" + "、".join(f"{n}（{k}，约 {t // 3600 + 1} 小时后恢复）" for n, k, t in cooled))
+        ui.line("  · 已降级到链尾：" + "、".join(
+            f"{n}（vcp bench 判定不可用）" if k == "bench" else f"{n}（{k}，约 {t // 3600 + 1} 小时后恢复）"
+            for n, k, t in cooled))
     tried, note, cj = [], None, None
+    paid = set() if PINNED else paid_models()
     for name, lim in order:
+        if name in paid and not paid_ok(name, tried):
+            tried.append({"model": name, "kind": "paid", "msg": "付费模型未获同意，未调用"})
+            log["failover"] = tried
+            ui.line(f"  ⊘ {name} 是付费模型，未获同意，不调用")
+            continue
         use_model(name)
         log["model"] = name
         try:
@@ -607,7 +694,9 @@ def main():
     if not note or not cj:
         save_log()
         kinds = {t["kind"] for t in tried}
-        if "item" in kinds:
+        if "paid" in kinds:
+            rc, why = 6, "免费模型都不可用，付费兜底未获同意（终端里回答 y，或设 V2O_ALLOW_PAID=1）"
+        elif "item" in kinds:
             rc, why = 8, "可用模型都拒绝这一条（过长或审核）"
         elif "protocol" in kinds:
             rc, why = 1, "可用模型都没有按协议输出"

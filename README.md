@@ -2,7 +2,7 @@
 
 把 YouTube / B 站视频（或 GitHub 仓库）提炼成中文 Obsidian 笔记：frontmatter、callout、`[[双链]]`、可点击的时间戳，外加一张配套的 Canvas。
 
-分工原则：**脚本做确定性的事**（抓字幕、查重、质检、校验、Canvas 布局、写入），**模型只写两个文件**（`note.md`、`canvas_spec.json`）。起草默认用免费网关模型 hy4，Claude 只做兜底。
+分工原则：**脚本做确定性的事**（抓字幕、查重、质检、校验、Canvas 布局、写入），**模型只写两个文件**（`note.md`、`canvas_spec.json`）。起草走网关上的免费模型链（`V2O_LLM_MODELS`，失效自动降级换下一个；`hy4` 是这条起草引擎的名字），Claude 只做兜底。
 
 ## 用法
 
