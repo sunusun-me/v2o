@@ -17,6 +17,8 @@
 #                              v2o -s 加 --skip-flagged 则导入时就不放进收件箱。字段缺失一律当作公开
 #   v2o unskip --all|<链接>    从 v2o-skipped.md 挪回收件箱（合集标记保留）
 #   v2o publish|-p [--dry-run] [--yes] [-m 说明] [--prune]  同步到 GitHub（测试通过才推送，不强推）
+#   v2o review pack|save|stats   Arena 盲评：pack 拼材料（脱敏、限长）进剪贴板；在 arena.ai 对战投票后 save 存档+台账+工单卡；
+#                              stats 看各前沿模型的评审胜率（投票必须你本人做）
 #   v2o models [reset [模型…]]    模型链状态（降级、冷却、上次成功）；reset 清除记录
 #   v2o log [-f]               看日志；-f 实时跟随，本轮跑完自动退出
 #   v2o stats [--days N]       运行统计：原因码、成功路径、各阶段耗时、初稿质量漂移（读 $V2O_CACHE/runs.jsonl）
@@ -226,6 +228,7 @@ case "$1" in
   unskip) shift; python3 "$SKILL/scripts/v2o_inbox.py" unskip "$V2O_INBOX" "$@" ;;
   models) shift; if [ "${1:-}" = reset ]; then shift; python3 "$SKILL/scripts/v2o_llm.py" --models-reset "$@"; else python3 "$SKILL/scripts/v2o_llm.py" --models; fi ;;
   publish|-p) shift; python3 "$SKILL/scripts/v2o_publish.py" "$@" ;;
+  review) shift; python3 "$SKILL/scripts/v2o_review.py" "${@:-stats}" ;;
   log)    shift; show_log "${1:-}" ;;
   stats)  shift; python3 "$SKILL/scripts/v2o_runs.py" stats "$V2O_CACHE/runs.jsonl" "$@" ;;
   canary) shift; case "${1:-run}" in report|rebase) python3 "$SKILL/scripts/v2o_canary.py" "$@";; run) shift; python3 "$SKILL/scripts/v2o_canary.py" run "$@";; *) python3 "$SKILL/scripts/v2o_canary.py" run "$@";; esac ;;

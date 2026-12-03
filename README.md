@@ -77,3 +77,7 @@ python3 tests/test_outcome.py   # 结果信号：快照与现状比对、rate
 | [references/tutorial-beginner.md](references/tutorial-beginner.md) | 新手教程 |
 | [docs/REVIEW.md](docs/REVIEW.md) | 给外部评审的说明包 |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 六轮评审建议的核实、实测证据与处理结果 |
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。

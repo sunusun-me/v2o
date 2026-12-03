@@ -5,7 +5,7 @@
   0. 技能目录在某个 git 仓库里、且白名单内有未提交的改动 → 列出来并停下（可能是别的会话改到一半；--allow-dirty 才继续）
   1. 在临时目录克隆 GitHub 上的 v2o（不碰你本机的技能目录，也不碰 ~/.agents 这个大仓库）
   2. 远端比「上次由本机发布」时多了别处的提交 → 列出来并停下（不然本机旧内容会悄悄覆盖它们；外部评审 #6）
-  3. 按白名单复制：bin/ scripts/ tests/ references/ docs/ 下的文件 + 根目录 *.md 和 .gitignore；
+  3. 按白名单复制：bin/ scripts/ tests/ references/ docs/ 下的文件 + 根目录 *.md、LICENSE 和 .gitignore；
      跳过以 . 开头的路径、__pycache__、*.pyc；遇到符号链接直接停（外部评审 #2）
   4. 列出改动；没有改动就结束
   5. 改动里有二进制文件就停；扫描「新增的行」（不带颜色、逐行解析 diff）里的本机路径、密钥、cookie（外部评审 #1）
@@ -68,7 +68,7 @@ def allowed(rel):
         return False
     if any(skipped(x) for x in parts):
         return False
-    return (len(parts) == 1 and (rel.endswith(".md") or rel == ".gitignore")) or parts[0] in ALLOW_DIRS
+    return (len(parts) == 1 and (rel.endswith(".md") or rel in (".gitignore", "LICENSE"))) or parts[0] in ALLOW_DIRS
 
 
 def local_files():
