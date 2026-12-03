@@ -261,5 +261,36 @@ class PageGrouped(unittest.TestCase):
         self.assertIn("1. 修 A", md); self.assertIn("2. 修 B", md)
 
 
+class EvidenceMore(unittest.TestCase):
+    def test_blank_line_and_de_form(self):
+        lines = open(os.path.join(R.SKILL, "SKILL.md"), encoding="utf-8").read().splitlines()
+        blank = next(i for i, l in enumerate(lines, 1) if not l.strip())
+        full = next(i for i, l in enumerate(lines, 1) if l.strip())
+        ok, total, bad = R.evidence(f"见 SKILL.md:{blank} 和 SKILL.md:{full}；v2o_run.py 的 process() 与 v2o_run.py 的 nope_fn()")
+        self.assertEqual((ok, total), (2, 4))
+        self.assertTrue(any("空行" in b for b in bad))
+        self.assertTrue(any("nope_fn" in b for b in bad))
+
+
+class PageNames(unittest.TestCase):
+    """模型名带大写/空格/括号、侧栏有多条同名会话、材料里有 try: 之类代码行（2026-12-03 第 4 轮）"""
+    def test_structural_split(self):
+        page = (PAGE.replace("left-model-1", "Claude Opus 5.5 (thinking)").replace("right-model-2.5-high", "GPT-6 Luna Max")
+                .replace("Today\n", "Today\n" + "你是一位资深的软件工程评审，评审一个开源命令行工具 v2o。\n\n" * 4, 1)
+                + "\ntry:\n    pass\nexcept:\n    pass\n")
+        P = R.parse_page(page)
+        self.assertEqual([m for m, _, _ in P], ["Claude Opus 5.5 (thinking)", "GPT-6 Luna Max"])
+        self.assertIn("左边的总评", P[0][1]); self.assertIn("右边的总评", P[1][1])
+
+
+class PackLineNumbers(unittest.TestCase):
+    def test_numbered(self):
+        text, rows = R.build_pack(["scripts/v2o_run.py"], 400_000)
+        body = text.split("## 文件：scripts/v2o_run.py")[1]
+        src = open(os.path.join(R.SKILL, "scripts", "v2o_run.py"), encoding="utf-8").read().splitlines()
+        # 第 10 行的行号前缀和原文对得上
+        self.assertIn(f" 10| {src[9]}", body)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -87,6 +87,9 @@ def build_pack(files, max_chars):
             rows.append((rel, 0, 0, 0)); continue
         raw = _rd(p)
         body, hits = redact(raw)
+        # 每行前加「行号| 」：模型不用自己数行，引用的 文件:行号 才可能准（2026-12-03 第 4 轮行号普遍偏 50 行）
+        w = len(str(body.count("\n") + 1))
+        body = "\n".join(f"{i:>{w}}| {line}" for i, line in enumerate(body.splitlines(), 1))
         room = max(0, budget - len(rel) - 40)
         if len(body) > room:
             body = body[:room] + f"\n…（已截断：原文 {len(raw)} 字符，只附前 {room} 字符）"
@@ -156,11 +159,13 @@ def evidence(text):
         f = _find(path)
         if f is None:
             bad.append(f"{path}:{a}（文件不存在）"); continue
-        n = len(_rd(f).splitlines())
+        lines = _rd(f).splitlines(); n = len(lines)
         if int(b or a) > n or int(a) < 1:
             bad.append(f"{path}:{a}{'-' + b if b else ''}（文件只有 {n} 行）"); continue
+        if not b and not lines[int(a) - 1].strip():
+            bad.append(f"{path}:{a}（指向空行，行号多半不准）"); continue
         ok += 1
-    for path, names in re.findall(r"([A-Za-z0-9_./-]+\.py)(?:::|[:：])\s*((?:[A-Za-z_]\w*(?:\(\))?\s*/\s*)*[A-Za-z_]\w*(?:\(\))?)", text):
+    for path, names in re.findall(r"([A-Za-z0-9_./-]+\.py)(?:::|[:：]|\s*的\s*)\s*`?((?:[A-Za-z_]\w*(?:\(\))?\s*/\s*)*[A-Za-z_]\w*(?:\(\))?)", text):
         f = _find(path)
         for name in re.findall(r"[A-Za-z_]\w*", names):
             if (path, name) in seen:
@@ -176,7 +181,8 @@ def evidence(text):
 
 
 HEADINGS = ("总评", "评分", "最值得改的 5 件事", "最值得改的5件事", "应该保留的设计", "需要作者确认")
-MODEL_LINE = re.compile(r"^[a-z0-9][a-z0-9._:/-]{2,63}$")
+MODEL_LINE = re.compile(r"^[a-z0-9][a-z0-9._:/-]{1,62}[a-z0-9]$")
+NOT_MODEL = {"try", "else", "finally", "return", "pass", "true", "false", "none", "null", "main", "done"}
 
 
 def _page_md(lines):
@@ -210,37 +216,51 @@ def _page_md(lines):
     return "\n".join(out).strip() + "\n"
 
 
+def _is_head(line, *names):
+    return line.strip().lstrip("#").strip() in names
+
+
 def parse_page(text):
     """从 Arena 对战页整页文本里切出两份回答：返回 [(模型名, 评审 markdown, 说明)]；认不出返回 []。
-    结构（2026-12 实测）：题目首行 → 模型名一行 → 回答 → 模型名一行 → 回答 → 题目全文再次出现。
+    按结构切，不靠模型名长相（2026-12-03 第 4 轮模型名带大写/空格，旧规则扫进了代码）：
+      题目首行 → 下一个非空行 = 模型 A 名 → 回答 A（含「总评」）→ 一个短行 = 模型 B 名，其后几行内出现
+      「Thought for」或「总评」→ 回答 B → 题目全文再次出现 / 页脚。
     推理模型的回答前有「Thought for N seconds」+ 思考过程，正式回答从最后一个「总评」开始。"""
     prompt_head = _rd(PROMPT).strip().splitlines()[0][:30] if os.path.exists(PROMPT) else "你是一位资深的软件工程评审"
     L = text.replace("\r", "").splitlines()
-    starts = [i for i, l in enumerate(L) if l.strip().startswith(prompt_head)]
-    for st in starts:
-        names = []
-        j = st + 1
-        while j < len(L) and len(names) < 2:
-            t = L[j].strip()
-            if MODEL_LINE.match(t) and (not names or j > names[-1] + 3):
-                names.append(j)
-            elif names and t.startswith(prompt_head):
-                break
-            j += 1
-        if len(names) < 2:
+    nxt = lambda i: next((k for k in range(i + 1, len(L)) if L[k].strip()), None)
+    def starts_resp(k):  # 模型名的下一个非空行，必须就是「Thought for …」或「总评」
+        j = nxt(k)
+        return j is not None and (re.match(r"^Thought for ", L[j].strip()) is not None or _is_head(L[j], "总评"))
+    for st, line in enumerate(L):
+        if not line.strip().startswith(prompt_head):
             continue
-        end = next((k for k in range(names[1] + 1, len(L)) if L[k].strip().startswith(prompt_head)), len(L))
+        a = nxt(st)
+        if a is None or len(L[a].strip()) > 64 or not starts_resp(a):
+            continue  # 侧栏里的会话标题等：后面不是「模型名 + 回答」
+        heads = [k for k in range(a + 1, len(L)) if _is_head(L[k], "总评")]
+        if not heads:
+            continue
+        b = next((k for k in range(heads[0] + 1, len(L))
+                  if L[k].strip() and len(L[k].strip()) <= 64 and not L[k].strip().startswith(prompt_head)
+                  and not _is_head(L[k], *HEADINGS) and L[k - 1].strip() == "" and starts_resp(k)), None)
+        if b is None:
+            continue
+        end = next((k for k in range(b + 1, len(L)) if L[k].strip().startswith(prompt_head)
+                    or L[k].strip() in ("Chat", "Powered by SupaMaus")), len(L))
         out = []
-        for a, b in ((names[0], names[1]), (names[1], end)):
-            block = L[a + 1:b]
+        for x, y in ((a, b), (b, end)):
+            block = L[x + 1:y]
             note = ""
-            if any(re.match(r"^Thought for ", x.strip()) for x in block):
-                heads = [k for k, x in enumerate(block) if x.strip().lstrip("#").strip() == "总评"]
-                if heads:
+            if any(re.match(r"^Thought for ", t.strip()) for t in block):
+                hs = [k for k, t in enumerate(block) if _is_head(t, "总评")]
+                if hs:
                     note = "已去掉思考过程"
-                    block = block[heads[-1]:]
-            out.append((L[a].strip(), _page_md(block), note))
-        return out
+                    block = block[hs[-1]:]
+            out.append((L[x].strip(), _page_md(block), note))
+        looks = all(re.search(r"^## (总评|评分)", md, re.M) for _, md, _ in out)
+        if looks and out[0][0] != out[1][0]:
+            return out
     return []
 
 
@@ -292,10 +312,14 @@ def cmd_save(a):
         if not page:
             sys.exit("v2o review: --page 里认不出对战结构（题目 + 两个模型名）")
     elif not (a.a or a.b):
-        input("在 Arena 对战页揭晓模型名后按 Cmd+A、Cmd+C 复制整页，然后回车（认不出整页就改为分别粘贴两份）：")
-        page = parse_page(clip_paste()) or None
+        raw = read_block("对战整页（在 Arena 揭晓模型名后 Cmd+A、Cmd+C）")
+        page = parse_page(raw) or None
         if not page:
-            print("剪贴板里认不出整页对战结构，改为分别粘贴")
+            d0 = os.path.expanduser(os.environ.get("V2O_REVIEW_DIR") or os.path.join(CACHE, "reviews"))
+            os.makedirs(d0, exist_ok=True)
+            fail = os.path.join(d0, f"_arena-page-fail-{datetime.datetime.now():%Y%m%d-%H%M%S}.txt")
+            _wr(fail, raw)
+            print(f"认不出整页对战结构，原文已存 {fail}（发给 Claude 修解析）；改为分别粘贴两份")
     if page:
         (ma0, A, na), (mb0, B, nb) = page
         a.model_a, a.model_b = a.model_a or ma0, a.model_b or mb0
