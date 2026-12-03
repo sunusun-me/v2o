@@ -177,5 +177,13 @@ class Paste(unittest.TestCase):
         self.assertEqual(got, "第一行\n第二行\n")
 
 
+class EvidenceFunc(unittest.TestCase):
+    def test_function_refs(self):
+        ok, total, bad = R.evidence("见 `scripts/v2o_run.py:claude_env()` 与 `scripts/v2o_llm.py:vault_names()/vault_hits()`，"
+                                    "以及 `scripts/v2o_llm.py:BENCH_RESULTS`、`scripts/v2o_run.py:no_such_func()`")
+        self.assertEqual((ok, total), (4, 5))
+        self.assertTrue(any("no_such_func" in b for b in bad))
+
+
 if __name__ == "__main__":
     unittest.main()

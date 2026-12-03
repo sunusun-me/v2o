@@ -139,23 +139,38 @@ def suggestions(text):
     return [i.strip() for i in items if i.strip()][:10]
 
 
+def _find(path):
+    cand = [os.path.join(SKILL, path.lstrip("./"))] + glob.glob(os.path.join(SKILL, "**", os.path.basename(path)), recursive=True)
+    return next((c for c in cand if os.path.isfile(c)), None)
+
+
 def evidence(text):
-    """核对评审里引用的「路径:行号」：文件在技能目录里存在、行号不超过文件行数。返回 (有效数, 总数, [无效引用])"""
-    refs = re.findall(r"([\w./-]+\.(?:py|md|sh|tsv|json))[:：]\s*(\d+)(?:\s*[-–]\s*(\d+))?", text)
+    """核对评审里的代码引用：「路径:行号[-行号]」要求文件存在、行号在范围内；
+    「路径:函数名()」（可用 / 连写多个）要求文件里真有 def 函数名 或 名字 = 。返回 (有效数, 总数, [无效引用])"""
     ok, bad, seen = 0, [], set()
-    for path, a, b in refs:
-        key = (path, a, b)
-        if key in seen:
+    for path, a, b in re.findall(r"([\w./-]+\.(?:py|md|sh|tsv|json))[:：]\s*(\d+)(?:\s*[-–]\s*(\d+))?", text):
+        if (path, a, b) in seen:
             continue
-        seen.add(key)
-        cand = [os.path.join(SKILL, path.lstrip("./"))] + glob.glob(os.path.join(SKILL, "**", os.path.basename(path)), recursive=True)
-        f = next((c for c in cand if os.path.isfile(c)), None)
+        seen.add((path, a, b))
+        f = _find(path)
         if f is None:
             bad.append(f"{path}:{a}（文件不存在）"); continue
         n = len(_rd(f).splitlines())
         if int(b or a) > n or int(a) < 1:
             bad.append(f"{path}:{a}{'-' + b if b else ''}（文件只有 {n} 行）"); continue
         ok += 1
+    for path, names in re.findall(r"([\w./-]+\.py)[:：]\s*((?:[A-Za-z_]\w*(?:\(\))?\s*/\s*)*[A-Za-z_]\w*(?:\(\))?)", text):
+        f = _find(path)
+        for name in re.findall(r"[A-Za-z_]\w*", names):
+            if (path, name) in seen:
+                continue
+            seen.add((path, name))
+            if f is None:
+                bad.append(f"{path}:{name}（文件不存在）"); continue
+            if re.search(rf"^\s*(?:async\s+)?def\s+{name}\b|^{name}\s*=|^\s*(?:from\s+\S+\s+)?import\b[^\n]*\b{name}\b", _rd(f), re.M):
+                ok += 1
+            else:
+                bad.append(f"{path}:{name}（文件里没有这个函数/常量）")
     return ok, len(seen), bad
 
 
