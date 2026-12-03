@@ -149,7 +149,7 @@ def evidence(text):
     """核对评审里的代码引用：「路径:行号[-行号]」要求文件存在、行号在范围内；
     「路径:函数名()」（可用 / 连写多个）要求文件里真有 def 函数名 或 名字 = 。返回 (有效数, 总数, [无效引用])"""
     ok, bad, seen = 0, [], set()
-    for path, a, b in re.findall(r"([\w./-]+\.(?:py|md|sh|tsv|json))[:：]\s*(\d+)(?:\s*[-–]\s*(\d+))?", text):
+    for path, a, b in re.findall(r"([A-Za-z0-9_./-]+\.(?:py|md|sh|tsv|json))[:：]\s*(\d+)(?:\s*[-–]\s*(\d+))?", text):
         if (path, a, b) in seen:
             continue
         seen.add((path, a, b))
@@ -160,7 +160,7 @@ def evidence(text):
         if int(b or a) > n or int(a) < 1:
             bad.append(f"{path}:{a}{'-' + b if b else ''}（文件只有 {n} 行）"); continue
         ok += 1
-    for path, names in re.findall(r"([\w./-]+\.py)[:：]\s*((?:[A-Za-z_]\w*(?:\(\))?\s*/\s*)*[A-Za-z_]\w*(?:\(\))?)", text):
+    for path, names in re.findall(r"([A-Za-z0-9_./-]+\.py)(?:::|[:：])\s*((?:[A-Za-z_]\w*(?:\(\))?\s*/\s*)*[A-Za-z_]\w*(?:\(\))?)", text):
         f = _find(path)
         for name in re.findall(r"[A-Za-z_]\w*", names):
             if (path, name) in seen:
@@ -181,12 +181,14 @@ MODEL_LINE = re.compile(r"^[a-z0-9][a-z0-9._:/-]{2,63}$")
 
 def _page_md(lines):
     """Arena 整页复制出来的纯文本 → 还原成 markdown：小标题加 ##，Tab 表格转 | 表，「最值得改」逐行编号"""
-    out, sec, n = [], "", 0
+    out, sec, n, item_open = [], "", 0, False
+    # 「最值得改」里有「改动量」行 → 一条建议是多行（标题…改动量）；没有 → 一行一条
+    grouped = any(re.match(r"^(预计)?改动量", x.strip()) for x in lines)
     for l in lines:
         t = l.strip()
         h = t.lstrip("#").strip()
         if h in HEADINGS:
-            sec, n = h, 0
+            sec, n, item_open = h, 0, False
             out += ["", f"## {h}"]; continue
         if "\t" in l and sec == "评分":
             cells = [c.strip() for c in l.split("\t")]
@@ -195,7 +197,13 @@ def _page_md(lines):
                 out.append("|" + "---|" * len(cells))
             continue
         if sec.startswith("最值得改") and t and not re.match(r"^\d+[.、)）]", t):
-            n += 1; out.append(f"{n}. {t}"); continue
+            if item_open:
+                out.append(f"   {t}")
+            else:
+                n += 1; out.append(f"{n}. {t}"); item_open = grouped
+            if re.match(r"^(预计)?改动量", t):
+                item_open = False
+            continue
         if sec in ("应该保留的设计", "需要作者确认") and t and not t.startswith(("-", "*")):
             out.append(f"- {t}"); continue
         out.append(l.rstrip())
@@ -373,16 +381,19 @@ def cmd_stats(a):
     for line in _rd(led).splitlines():
         r = json.loads(line)
         for side in ("a", "b"):
-            m = r[f"model_{side}"]; s = st.setdefault(m, {"n": 0, "win": 0, "sugg": 0, "score": [], "ev": [0, 0]})
+            m = r[f"model_{side}"]; s = st.setdefault(m, {"n": 0, "win": 0, "sugg": 0, "score": [], "ev": [0, 0], "cw": 0, "cn": 0})
+            if r.get("claude_pick"):
+                s["cn"] += 1; s["cw"] += r["claude_pick"] == side.upper()
             ev = r.get(f"evidence_{side}") or [0, 0]; s["ev"][0] += ev[0]; s["ev"][1] += ev[1]
             s["n"] += 1; s["sugg"] += r.get(f"n_sugg_{side}", 0)
             s["win"] += r["vote"] == side.upper()
             if r.get(f"avg_{side}") is not None: s["score"].append(r[f"avg_{side}"])
-    print(f"{'模型':36s} 参评 胜 胜率  平均建议  平均给分  证据有效")
+    print(f"{'模型':36s} 参评 胜 胜率  平均建议  平均给分  证据有效  核实后胜")
     for m, s in sorted(st.items(), key=lambda kv: (-kv[1]["win"] / kv[1]["n"], -kv[1]["n"])):
         sc = f"{sum(s['score']) / len(s['score']):.2f}" if s["score"] else "-"
         evp = f"{s['ev'][0] / s['ev'][1]:.0%}" if s["ev"][1] else "-"
-        print(f"{m[:36]:36s} {s['n']:4d} {s['win']:2d} {s['win'] / s['n']:4.0%}  {s['sugg'] / s['n']:8.1f}  {sc:>7s}  {evp:>7s}")
+        cw = f"{s['cw']}/{s['cn']}" if s["cn"] else "-"
+        print(f"{m[:36]:36s} {s['n']:4d} {s['win']:2d} {s['win'] / s['n']:4.0%}  {s['sugg'] / s['n']:8.1f}  {sc:>7s}  {evp:>7s}  {cw:>7s}")
     return 0
 
 

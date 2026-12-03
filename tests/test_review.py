@@ -252,5 +252,14 @@ class Page(unittest.TestCase):
         self.assertEqual(R.parse_page("随便一段文字\nfoo\nbar"), [])
 
 
+class PageGrouped(unittest.TestCase):
+    def test_multiline_items_grouped(self):
+        lines = ["最值得改的 5 件事", "修 A", "问题：x", "证据：scripts/v2o_run.py:run()", "改动量：小",
+                 "修 B", "问题：y", "预计改动量：中", "应该保留的设计", "好设计"]
+        md = R._page_md(lines)
+        self.assertEqual(len(R.suggestions(md)), 2)
+        self.assertIn("1. 修 A", md); self.assertIn("2. 修 B", md)
+
+
 if __name__ == "__main__":
     unittest.main()
