@@ -158,5 +158,24 @@ class Evidence(unittest.TestCase):
         self.assertEqual(row["evidence_b"][1] - row["evidence_a"][1], 1)
 
 
+class Paste(unittest.TestCase):
+    """粘贴多行：一次性到达也要全部收下（2026-12-03 实测：旧版 input() 只收第一行，其余行漏进 zsh）"""
+    def test_multiline_paste_through_pipe(self):
+        r, w = os.pipe()
+        os.write(w, REVIEW.encode("utf-8")); os.close(w)
+        with os.fdopen(r) as f:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                got = R.read_block("A", stream=f, wait=0.2)
+        self.assertEqual(got, REVIEW)
+        self.assertGreater(len(got.splitlines()), 10)
+
+    def test_stringio_fallback(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            got = R.read_block("A", stream=io.StringIO("第一行\n第二行\n"))
+        self.assertEqual(got, "第一行\n第二行\n")
+
+
 if __name__ == "__main__":
     unittest.main()

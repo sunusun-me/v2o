@@ -8,7 +8,7 @@
       拼好「评审提示词 + README + SKILL.md + 核心脚本」，脱敏（本机路径→~/，密钥/cookie→[已脱敏]），
       超长按文件截断，复制到剪贴板，同时存一份到 $V2O_CACHE/review/。到 Arena 的 Battle 里粘贴即可。
   v2o review save  [--a 文件 --b 文件] [--model-a 名 --model-b 名] [--vote A|B|tie|bad]
-      投完票、模型名揭晓之后运行。不给 --a/--b 就依次提示你「复制 A 的评审 → 回车」「复制 B → 回车」（读剪贴板）。
+      投完票、模型名揭晓之后运行。不给 --a/--b 就依次要 A、B 两份评审：直接粘贴进终端（自动收完），或复制后按回车读剪贴板。
       存成 <评审目录>/v2o-arena-日期.md，追加一行台账 reviews.jsonl；设置了 V2O_REVIEW_INBOX 时，
       把胜方（平局则双方）的「最值得改的 5 件事」写成一张给 Kerr 的工单卡放进那个目录。
   v2o review stats
@@ -174,9 +174,35 @@ def git_rev():
         return ""
 
 
+def read_block(label, stream=None, wait=0.8):
+    """读一份评审：直接粘贴多行进来（粘贴结束后 0.8 秒内没有新内容就算收完，不用按 Ctrl-D），
+    或者先在网页上复制、这里直接回车，从剪贴板读。直接读文件描述符，避开 Python 输入缓冲吞掉后续行。"""
+    import select
+    stream = stream or sys.stdin
+    print(f"{label}：把评审全文粘贴到这里（贴完稍等一下自动收完）；或者先在网页上复制，再直接按回车读剪贴板", flush=True)
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if fd is None:  # 测试里的 StringIO 之类：第一行空 → 剪贴板，否则读到底
+        first = stream.readline()
+        return clip_paste() if first.strip() == "" else first + stream.read()
+    chunks = [os.read(fd, 65536)]
+    if chunks[0].strip() == b"":
+        return clip_paste()
+    while select.select([fd], [], [], wait)[0]:
+        b = os.read(fd, 65536)
+        if not b:
+            break
+        chunks.append(b)
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    print(f"  收到 {len(text.splitlines())} 行、{len(text)} 字符", flush=True)
+    return text
+
+
 def cmd_save(a):
-    A = _rd(a.a) if a.a else (input("复制模型 A 的评审全文，回车：") or "", clip_paste())[1]
-    B = _rd(a.b) if a.b else (input("复制模型 B 的评审全文，回车：") or "", clip_paste())[1]
+    A = _rd(a.a) if a.a else read_block("模型 A 的评审")
+    B = _rd(a.b) if a.b else read_block("模型 B 的评审")
     if A.strip() == B.strip():
         sys.exit("v2o review: A 和 B 的内容一样（是不是忘了复制第二份？）")
     ma = a.model_a or ask("模型 A 是（揭晓后的名字）：")
