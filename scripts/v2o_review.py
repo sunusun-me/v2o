@@ -139,6 +139,26 @@ def suggestions(text):
     return [i.strip() for i in items if i.strip()][:10]
 
 
+def evidence(text):
+    """核对评审里引用的「路径:行号」：文件在技能目录里存在、行号不超过文件行数。返回 (有效数, 总数, [无效引用])"""
+    refs = re.findall(r"([\w./-]+\.(?:py|md|sh|tsv|json))[:：]\s*(\d+)(?:\s*[-–]\s*(\d+))?", text)
+    ok, bad, seen = 0, [], set()
+    for path, a, b in refs:
+        key = (path, a, b)
+        if key in seen:
+            continue
+        seen.add(key)
+        cand = [os.path.join(SKILL, path.lstrip("./"))] + glob.glob(os.path.join(SKILL, "**", os.path.basename(path)), recursive=True)
+        f = next((c for c in cand if os.path.isfile(c)), None)
+        if f is None:
+            bad.append(f"{path}:{a}（文件不存在）"); continue
+        n = len(_rd(f).splitlines())
+        if int(b or a) > n or int(a) < 1:
+            bad.append(f"{path}:{a}{'-' + b if b else ''}（文件只有 {n} 行）"); continue
+        ok += 1
+    return ok, len(seen), bad
+
+
 def ask(prompt, choices=None):
     while True:
         v = input(prompt).strip()
@@ -174,17 +194,27 @@ def cmd_save(a):
     sa, sb, ga, gb = scores(A), scores(B), suggestions(A), suggestions(B)
     winner = {"A": ma, "B": mb}.get(vote, "")
     avg = lambda s: round(sum(s) / len(s), 2) if s else None
+    ea, eb = evidence(A), evidence(B)
+    pct = lambda e: f"{e[0]}/{e[1]}" + (f"（{e[0] / e[1]:.0%}）" if e[1] else "")
+    bad_lines = "".join(f"- A：{x}\n" for x in ea[2][:15]) + "".join(f"- B：{x}\n" for x in eb[2][:15])
+    verify = (f"## 证据核验（脚本自动）\n\n引用的「文件:行号」能在 v2o {rev or '当前版本'} 里找到：A {pct(ea)}，B {pct(eb)}。\n"
+              f"只核对文件存在、行号在范围内，不核对那一行说的是不是评审所说的内容（那是下面判读的事）。\n\n"
+              + (f"无效引用：\n{bad_lines}\n" if bad_lines else "没有无效引用。\n\n")
+              + "## Claude 判读\n\n（待写：把这个文件的路径发给 Claude）\n\n")
     _wr(path, 
         f"---\ntype: v2o-review\ndate: {day}\nv2o_rev: {rev}\nmodel_a: {ma}\nmodel_b: {mb}\nvote: {vote}\nwinner: {winner}\n---\n\n"
         f"# v2o Arena 盲评 {day}\n\n| | 模型 | 平均分 | 建议条数 |\n|---|---|---|---|\n"
         f"| A{' ✅' if vote == 'A' else ''} | {ma} | {avg(sa)} | {len(ga)} |\n| B{' ✅' if vote == 'B' else ''} | {mb} | {avg(sb)} | {len(gb)} |\n\n"
-        f"投票：{vote}（v2o 版本 {rev or '未知'}）\n\n## 评审 A · {ma}\n\n{A.strip()}\n\n## 评审 B · {mb}\n\n{B.strip()}\n")
+        f"投票：{vote}（v2o 版本 {rev or '未知'}）\n\n{verify}## 评审 A · {ma}\n\n{A.strip()}\n\n## 评审 B · {mb}\n\n{B.strip()}\n")
     led = os.path.join(d, "reviews.jsonl")
     with open(led, "a", encoding="utf-8") as f:
         f.write(json.dumps({"date": day, "file": os.path.basename(path), "v2o_rev": rev, "model_a": ma, "model_b": mb,
                             "vote": vote, "winner": winner, "avg_a": avg(sa), "avg_b": avg(sb),
-                            "n_sugg_a": len(ga), "n_sugg_b": len(gb)}, ensure_ascii=False) + "\n")
+                            "n_sugg_a": len(ga), "n_sugg_b": len(gb),
+                            "evidence_a": list(ea[:2]), "evidence_b": list(eb[:2])}, ensure_ascii=False) + "\n")
+    print(f"证据核验：A {pct(ea)}，B {pct(eb)}" + ("（有无效引用，见存档）" if ea[2] or eb[2] else ""))
     print(f"已存 {path}；台账 {led}")
+    print("要 Claude 判读：把上面这个存档路径发给它，它会写进「Claude 判读」一节，并附一段可贴回 Arena 的英文反馈")
     card = make_card(path, day, vote, ma, mb, ga, gb)
     if card:
         print(f"已生成工单卡 {card}")
@@ -224,14 +254,16 @@ def cmd_stats(a):
     for line in _rd(led).splitlines():
         r = json.loads(line)
         for side in ("a", "b"):
-            m = r[f"model_{side}"]; s = st.setdefault(m, {"n": 0, "win": 0, "sugg": 0, "score": []})
+            m = r[f"model_{side}"]; s = st.setdefault(m, {"n": 0, "win": 0, "sugg": 0, "score": [], "ev": [0, 0]})
+            ev = r.get(f"evidence_{side}") or [0, 0]; s["ev"][0] += ev[0]; s["ev"][1] += ev[1]
             s["n"] += 1; s["sugg"] += r.get(f"n_sugg_{side}", 0)
             s["win"] += r["vote"] == side.upper()
             if r.get(f"avg_{side}") is not None: s["score"].append(r[f"avg_{side}"])
-    print(f"{'模型':36s} 参评 胜 胜率  平均建议  平均给分")
+    print(f"{'模型':36s} 参评 胜 胜率  平均建议  平均给分  证据有效")
     for m, s in sorted(st.items(), key=lambda kv: (-kv[1]["win"] / kv[1]["n"], -kv[1]["n"])):
         sc = f"{sum(s['score']) / len(s['score']):.2f}" if s["score"] else "-"
-        print(f"{m[:36]:36s} {s['n']:4d} {s['win']:2d} {s['win'] / s['n']:4.0%}  {s['sugg'] / s['n']:8.1f}  {sc:>7s}")
+        evp = f"{s['ev'][0] / s['ev'][1]:.0%}" if s["ev"][1] else "-"
+        print(f"{m[:36]:36s} {s['n']:4d} {s['win']:2d} {s['win'] / s['n']:4.0%}  {s['sugg'] / s['n']:8.1f}  {sc:>7s}  {evp:>7s}")
     return 0
 
 

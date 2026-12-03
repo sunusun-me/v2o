@@ -132,5 +132,31 @@ class Save(unittest.TestCase):
         self.assertIn("100%", lines[0])
 
 
+class Evidence(unittest.TestCase):
+    def test_refs_checked_against_real_files(self):
+        n = len(open(os.path.join(R.SKILL, "scripts", "v2o_run.py"), encoding="utf-8").read().splitlines())
+        text = (f"见 scripts/v2o_run.py:10 和 scripts/v2o_run.py:{n + 50}；"
+                "又见 scripts/nope.py:3；README.md：1；v2o_llm.py:5-8；重复 scripts/v2o_run.py:10")
+        ok, total, bad = R.evidence(text)
+        self.assertEqual(total, 5)  # 重复的只算一次
+        self.assertEqual(ok, 3)     # v2o_run.py:10、README.md：1、v2o_llm.py:5-8（只写文件名也能找到）
+        self.assertTrue(any("nope.py" in b and "不存在" in b for b in bad))
+        self.assertTrue(any("只有" in b for b in bad))
+
+    def test_archive_has_verify_and_claude_slot(self):
+        d = tempfile.mkdtemp(prefix="v2o-review-ev-"); self.addCleanup(shutil.rmtree, d, True)
+        open(f"{d}/a.md", "w").write(REVIEW); open(f"{d}/b.md", "w").write(REVIEW + "\n另见 scripts/ghost.py:1")
+        os.environ["V2O_REVIEW_DIR"] = f"{d}/r"; self.addCleanup(os.environ.pop, "V2O_REVIEW_DIR", None)
+        rc, out = run(R.main, ["save", "--a", f"{d}/a.md", "--b", f"{d}/b.md", "--model-a", "x", "--model-b", "y",
+                               "--vote", "A", "--date", "2026-12-03"])
+        body = open(f"{d}/r/v2o-arena-2026-12-03.md", encoding="utf-8").read()
+        self.assertIn("## 证据核验", body)
+        self.assertIn("ghost.py", body)
+        self.assertIn("## Claude 判读", body)
+        self.assertIn("证据核验：A", out)
+        row = json.loads(open(f"{d}/r/reviews.jsonl").read().splitlines()[-1])
+        self.assertEqual(row["evidence_b"][1] - row["evidence_a"][1], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
