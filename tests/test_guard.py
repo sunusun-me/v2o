@@ -133,5 +133,39 @@ class AlignLinks(unittest.TestCase):  # R12031127 第 2 条
         n, k = align_links("[[prompt  engineering|提示工程]]", self.NAMES)
         self.assertEqual((n, k), ("[[Prompt Engineering|提示工程]]", 1))
 
+    def test_frontmatter_alias_aligned(self):  # C4：命中 aliases 对齐成确切笔记名，原文留作显示名
+        n, k = align_links("用 [[rag]] 和 [[RAG|检索]]", self.NAMES, aliases={"RAG": "检索增强生成"})
+        self.assertEqual((n, k), ("用 [[检索增强生成|rag]] 和 [[检索增强生成|检索]]", 2))
+
+    def test_names_object_carries_aliases(self):  # finalize 调用 align_links(note, vault_note_names())
+        from v2o_finalize import vault_note_names
+        v = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, v, True)
+        open(f"{v}/检索增强生成.md", "w", encoding="utf-8").write("---\naliases:\n  - RAG\n---\n")
+        names = vault_note_names(v)
+        self.assertEqual(list(names), ["检索增强生成"])
+        self.assertEqual(align_links("[[RAG]]", names), ("[[检索增强生成|RAG]]", 1))
+
+    def test_unmatched_default_keep(self):  # R12031127：概念节点默认不降级
+        os.environ.pop("V2O_LINK_UNMATCHED", None)
+        self.assertEqual(align_links("[[全新概念]]", self.NAMES), ("[[全新概念]]", 0))
+
+    def test_unmatched_plain_mode(self):  # C4：可选模式，未命中降纯文本（别名形式降为别名）
+        n, k = align_links("[[全新概念]]、[[未知|显示名]]、[[未知#节|节名]]、[[prompt engineering]]",
+                           self.NAMES, unmatched="plain")
+        self.assertEqual(n, "全新概念、显示名、节名、[[Prompt Engineering|prompt engineering]]")
+        self.assertEqual(k, 4)
+        os.environ["V2O_LINK_UNMATCHED"] = "plain"
+        try:
+            self.assertEqual(align_links("[[全新概念]]", self.NAMES), ("全新概念", 1))
+        finally:
+            os.environ.pop("V2O_LINK_UNMATCHED", None)
+
+    def test_plain_mode_keeps_batch_links(self):  # r2o 总览↔模块互链（同批新建、vault 里还没有）不能被降
+        note = "[[2026-12-03 v2o 源码解读]] 见 [[v2o · 模型链|模型链]]，另有 [[无关概念]]"
+        keep = ["2026-12-03 v2o 源码解读", "v2o · 模型链"]
+        n, k = align_links(note, self.NAMES, unmatched="plain", keep=keep)
+        self.assertEqual(n, "[[2026-12-03 v2o 源码解读]] 见 [[v2o · 模型链|模型链]]，另有 无关概念")
+        self.assertEqual(k, 1)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

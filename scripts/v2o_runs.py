@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""运行记录：每条链接处理到终态时，往 $V2O_CACHE/runs.jsonl 追加一行结构化 JSON（第三轮评审 #4）。
+"""运行记录：每条链接处理到终态时，往 $V2O_STATE/runs.jsonl 追加一行结构化 JSON（第三轮评审 #4）。
+
+状态与缓存分家（2026-12-03 C2）：runs / outcome / canary 这些「丢了就没了」的历史放 V2O_STATE
+（默认 ${XDG_DATA_HOME:-~/.local/share}/v2o），$V2O_CACHE 只留可重新下载的缓存。
+旧版本放在 $V2O_CACHE 里的状态文件，第一次运行时由 migrate() 自动搬过去（目标已有则不覆盖）。
+runs.jsonl 超过 ROTATE_LINES 行时，非当月的行按月归档到 runs-YYYY-MM.jsonl。
 
 用法:
   v2o_runs.py stats   [runs.jsonl] [--days N]      漏斗、原因码 top、各阶段耗时、质量漂移（v2o stats 调它）
-  v2o_runs.py backfill <缓存目录> [runs.jsonl]       用现有缓存回灌（source=backfill，只写还没记过的 id）
+  v2o_runs.py backfill <缓存目录> [runs.jsonl]       用现有缓存回灌（默认写 $V2O_STATE/runs.jsonl）（source=backfill，只写还没记过的 id）
   v2o_runs.py revise  <目录>…                       统计 llm_log.json 里修订被守卫拒绝的原因分布
 
 一行记录的字段：ts id url kind status code path stages[{stage,rc,s}] secs
@@ -12,7 +17,7 @@
   r429 r429_wait_s llm_s（2026-12-02 加：限流次数、限流等待秒数、模型调用总耗时，夜间吞吐调参用）
 code 是枚举，未覆盖到的失败一律记 unknown——它的占比就是「不了解的失败」的比例。
 """
-import collections, glob, json, os, re, statistics, subprocess, sys, time
+import collections, glob, json, os, re, shutil, statistics, subprocess, sys, time
 
 CODES = {
     "ok": "成功", "dup": "重复跳过",
@@ -26,6 +31,86 @@ FETCH_CODE = {("video", 3): "fetch_no_subs", ("video", 4): "fetch_download", ("v
               ("repo", 2): "fetch_bad_url", ("repo", 4): "fetch_clone"}
 _YTDLP = None
 DRIFT_MIN = 10  # 漂移比较每半至少多少条实跑
+ROTATE_LINES = 5000  # runs.jsonl 超过这么多行就把非当月的行按月归档
+STATE_FILES = ("runs.jsonl", "outcome.jsonl", "outcome", "canary.jsonl")  # 从旧 $V2O_CACHE 迁出的状态
+
+
+def cache_dir():
+    return os.path.expanduser(os.environ.get("V2O_CACHE") or "~/.cache/v2o")
+
+
+def state_dir():
+    """状态目录：V2O_STATE > $XDG_DATA_HOME/v2o > ~/.local/share/v2o。只算路径，不碰文件系统（HOME 不存在也不报错）。"""
+    s = os.environ.get("V2O_STATE")
+    if s:
+        return os.path.expanduser(s)
+    return os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "v2o")
+
+
+def migrate(cache=None, state=None):
+    """把旧版本放在缓存里的状态文件搬到状态目录。幂等：源不存在或目标已存在就跳过（不覆盖，旧文件原样保留）。
+    返回搬走的名字列表；出错只打印，不影响处理本身。"""
+    cache, state = cache or cache_dir(), state or state_dir()
+    moved = []
+    try:
+        if os.path.realpath(cache) == os.path.realpath(state) or not os.path.isdir(cache):
+            return moved
+        names = list(STATE_FILES) + sorted(os.path.basename(p) for p in glob.glob(f"{glob.escape(cache)}/runs-????-??.jsonl"))
+        for name in names:
+            src, dst = os.path.join(cache, name), os.path.join(state, name)
+            if not os.path.exists(src) or os.path.exists(dst):
+                continue
+            os.makedirs(state, exist_ok=True)
+            try:
+                os.replace(src, dst)
+            except OSError:  # 跨文件系统：先完整复制到临时名，再改名、删源
+                tmp = dst + ".migrating"
+                (shutil.copytree if os.path.isdir(src) else shutil.copy2)(src, tmp)
+                os.replace(tmp, dst)
+                (shutil.rmtree if os.path.isdir(src) else os.remove)(src)
+            moved.append(name)
+        if moved:
+            print(f"v2o: 运行历史已从 {cache} 迁到 {state}：{'、'.join(moved)}", file=sys.stderr)
+    except Exception as e:
+        print(f"v2o_runs: 状态迁移失败 {type(e).__name__}: {e}（旧文件原样保留）", file=sys.stderr)
+    return moved
+
+
+def archive_path(runs_file, month):
+    root, ext = os.path.splitext(runs_file)
+    return f"{root}-{month}{ext or '.jsonl'}"
+
+
+def archives(runs_file):
+    """已有的按月归档，按月份升序。"""
+    root, ext = os.path.splitext(runs_file)
+    return sorted(glob.glob(f"{glob.escape(root)}-[0-9][0-9][0-9][0-9]-[0-9][0-9]{ext or '.jsonl'}"))
+
+
+def rotate(runs_file, limit=ROTATE_LINES, month=None):
+    """超过 limit 行时，把非当月的行追加到 runs-YYYY-MM.jsonl，主文件只留当月（和无法解析的行）。返回归档行数。"""
+    with open(runs_file, encoding="utf-8") as f:
+        lines = f.readlines()
+    if len(lines) <= limit:
+        return 0
+    month = month or time.strftime("%Y-%m")
+    keep, arch = [], collections.defaultdict(list)
+    for line in lines:
+        try:
+            m = str(json.loads(line).get("ts", ""))[:7]
+        except (ValueError, AttributeError):
+            m = ""
+        (arch[m] if re.fullmatch(r"\d{4}-\d{2}", m) and m != month else keep).append(line)
+    if not arch:
+        return 0
+    for m in sorted(arch):
+        with open(archive_path(runs_file, m), "a", encoding="utf-8") as f:
+            f.writelines(arch[m])
+    tmp = runs_file + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.writelines(keep)
+    os.replace(tmp, runs_file)
+    return sum(len(v) for v in arch.values())
 
 
 def ytdlp_version():
@@ -96,19 +181,27 @@ def record(runs_file, **kw):
         os.makedirs(os.path.dirname(runs_file) or ".", exist_ok=True)
         with open(runs_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        try:
+            rotate(runs_file)
+        except Exception as e:
+            print(f"v2o_runs: 归档失败 {type(e).__name__}: {e}", file=sys.stderr)
         return True
     except Exception as e:
         print(f"v2o_runs: 记录失败 {type(e).__name__}: {e}", file=sys.stderr)
         return False
 
 
-def load(path, days=None):
+def load(path, days=None, with_archives=False):
+    """默认只读主文件；with_archives=True 时先按月份读归档（有 days 时只读覆盖到的月份）。"""
     rows = []
-    if not os.path.exists(path):
-        return rows
     cut = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - days * 86400)) if days else ""
-    with open(path, encoding="utf-8") as fh:
-        lines = fh.readlines()
+    files = [a for a in archives(path) if a[-13:-6] >= cut[:7]] if with_archives else []
+    if os.path.exists(path):
+        files.append(path)
+    lines = []
+    for fp in files:
+        with open(fp, encoding="utf-8") as fh:
+            lines += fh.readlines()
     for line in lines:
         try:
             r = json.loads(line)
@@ -316,21 +409,22 @@ def last_ok(path):
 
 def main():
     a = sys.argv[1:]
-    cache = os.path.expanduser(os.environ.get("V2O_CACHE", "~/.cache/v2o"))
     if not a:
         print(__doc__); sys.exit(2)
+    migrate()
+    runs_file = os.path.join(state_dir(), "runs.jsonl")
     if a[0] == "stats":
         days = None
         if "--days" in a:
             i = a.index("--days"); days = float(a[i + 1]); del a[i:i + 2]
-        print(stats(load(a[1] if len(a) > 1 else f"{cache}/runs.jsonl", days)))
+        print(stats(load(a[1] if len(a) > 1 else runs_file, days, with_archives=True)))
     elif a[0] == "backfill":
-        n = backfill(a[1], a[2] if len(a) > 2 else f"{a[1]}/runs.jsonl")
+        n = backfill(a[1], a[2] if len(a) > 2 else runs_file)
         print(f"回灌 {n} 条")
     elif a[0] == "revise":
         print(revise_report(a[1:]))
     elif a[0] == "last":
-        print(last_ok(a[1] if len(a) > 1 else f"{cache}/runs.jsonl"))
+        print(last_ok(a[1] if len(a) > 1 else runs_file))
     else:
         print(__doc__); sys.exit(2)
 

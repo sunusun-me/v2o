@@ -43,7 +43,7 @@ class BenchShare(unittest.TestCase):
 
     def test_extend_role_appends_new_models_only(self):
         m = self.llm(V2O_LLM_EXTEND_ROLE="VCPRoleGeneral")
-        self.assertEqual([n for n, _ in m.model_order()[0]], ["b", "c", "x", "y", "a"])
+        self.assertEqual([n for n, _ in m.model_order()[0]], ["b", "c", "a", "x", "y"])  # 2026-12-03：自己链里降级的仍排在 VCP 扩展之前
 
     def test_pinned_model_untouched(self):
         m = load_llm(V2O_LLM_MODEL="a", V2O_BENCH_RESULTS=self.bench, V2O_VCP_ROUTER=self.router,

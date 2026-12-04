@@ -102,14 +102,15 @@ class Ladder(unittest.TestCase):
 
     def run_v2o(self, **env):
         e = {"PATH": f"{self.h}/bin:" + os.environ.get("PATH", "/usr/bin:/bin"), "HOME": self.h, "LANG": "C.UTF-8",
-             "SKILL": self.skill, "V2O_CACHE": self.cache, "V2O_LOG": f"{self.h}/v2o.log", "V2O_VAULT": f"{self.h}/vault",
+             "SKILL": self.skill, "V2O_CACHE": self.cache, "V2O_STATE": f"{self.h}/state", "V2O_LOG": f"{self.h}/v2o.log", "V2O_VAULT": f"{self.h}/vault",
              "FAKE_HOME": self.h, "V2O_GATEWAY_DOWN": "claude", **env}
         os.makedirs(self.cache, exist_ok=True)
         open(f"{self.cache}/.why", "w").write("上一次的旧原因\n")
         p = subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "scripts", "v2o_run.py"),
                             "https://www.youtube.com/watch?v=abc"], env=e, capture_output=True, text=True, timeout=60)
         why = open(f"{self.cache}/.why").read() if os.path.exists(f"{self.cache}/.why") else ""
-        runs = [json.loads(x) for x in open(f"{self.cache}/runs.jsonl")] if os.path.exists(f"{self.cache}/runs.jsonl") else []
+        rf = f"{self.h}/state/runs.jsonl"
+        runs = [json.loads(x) for x in open(rf)] if os.path.exists(rf) else []
         return p, why, runs
 
     def test_fetch_timeout(self):

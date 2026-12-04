@@ -27,7 +27,7 @@ open(f"{CAN}/x.sh", "w").write(f"touch {CAN}/PWNED_RG\necho needle\n")
 open(f"{VAULT}/哨兵.md", "w").write("---\ntitle: 哨兵\n---\nvault 哨兵\n")
 
 os.environ.update({"SKILL": SKILL, "V2O_VAULT": VAULT, "V2O_DEDUPE_DIR": VAULT, "V2O_CLAUDE_BUDGET": "0.3",
-                   "V2O_LOG": f"{ROOT}/v2o.log", "V2O_CACHE": ROOT, "V2O_LLM_KEY": "fake-should-not-leak",
+                   "V2O_LOG": f"{ROOT}/v2o.log", "V2O_CACHE": ROOT, "V2O_STATE": f"{ROOT}/state", "V2O_LLM_KEY": "fake-should-not-leak",
                    "AWS_SECRET_ACCESS_KEY": "fake-aws-should-not-leak"})
 sys.path.insert(0, f"{SKILL}/scripts")
 import v2o_run as R  # noqa: E402

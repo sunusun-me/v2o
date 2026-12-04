@@ -97,6 +97,7 @@ def free_port():
     return p
 
 
+@unittest.skipIf(os.environ.get("V2O_TEST_NO_PORTS") == "1", "本机不能绑定本地端口（run_all 探测）")
 class Ladder(unittest.TestCase):
     def run_v2o(self, port, key=True, extra_env=None, broken_ctx=False, no_rg=False, prep=None, args=None):
         home = tempfile.mkdtemp(prefix="v2o-test-")
@@ -131,7 +132,7 @@ class Ladder(unittest.TestCase):
             os.symlink(sys.executable, f"{home}/bin/python3")
         env = {"PATH": path, "HOME": home, "V2O_CONFIG": conf, "V2O_LLM_READ_TIMEOUT": "2",
                "V2O_LLM_429_SLEEP_SCALE": "0",
-               "V2O_CACHE": f"{home}/cache", "V2O_LLM_BASE": f"http://127.0.0.1:{port}/v1",
+               "V2O_CACHE": f"{home}/cache", "V2O_STATE": f"{home}/state", "V2O_LLM_BASE": f"http://127.0.0.1:{port}/v1",
                "V2O_LLM_TRIM": "0", "LANG": "en_US.UTF-8"}
         if key:
             env["V2O_LLM_KEY"] = "test-key"
@@ -151,7 +152,7 @@ class Ladder(unittest.TestCase):
         return p, claude, notes
 
     def runs(self):
-        p = f"{self.home}/cache/runs.jsonl"
+        p = f"{self.home}/state/runs.jsonl"
         return [json.loads(l) for l in open(p)] if os.path.exists(p) else []
 
     def scenario(self, script, **kw):
@@ -278,7 +279,7 @@ class Ladder(unittest.TestCase):
         inbox = open(f"{self.home}/videos.md").read()
         self.assertIn("v2o失败×1: 永久失败：会员专属", inbox)  # 第六轮 #1：第一次只记 1 次
         env = dict(os.environ, PATH=f"{self.home}/bin:/usr/bin:/bin:/opt/homebrew/bin", HOME=self.home,
-                   V2O_CONFIG=f"{self.home}/config.sh", V2O_CACHE=f"{self.home}/cache",
+                   V2O_CONFIG=f"{self.home}/config.sh", V2O_CACHE=f"{self.home}/cache", V2O_STATE=f"{self.home}/state",
                    V2O_LLM_BASE=f"http://127.0.0.1:{gw.port}/v1", V2O_LLM_KEY="k")
         subprocess.run([f"{SKILL}/bin/v2o", "inbox"], env=env, capture_output=True, text=True, timeout=60)
         self.assertIn("v2o失败×3", open(f"{self.home}/videos.md").read())  # 连续第二次才记满
@@ -442,7 +443,8 @@ class Ladder(unittest.TestCase):
 
     def test_repeated_reject_skips_claude(self):  # 第四轮 #8：同一条已「被拒 → 重写失败」过，不再烧 Opus
         def seen(home):
-            with open(f"{home}/cache/runs.jsonl", "w") as f:
+            os.makedirs(f"{home}/state", exist_ok=True)
+            with open(f"{home}/state/runs.jsonl", "w") as f:
                 f.write(json.dumps({"id": "youtube-TESTVID0001", "code": "gateway_reject",
                                     "stages": [{"stage": "hy4", "rc": 8}, {"stage": "claude_rewrite", "rc": 0}]}) + "\n")
         gw, p, claude, notes = self.scenario(["ok"], prep=seen, extra_env={"V2O_LLM_CTX": "1000"})

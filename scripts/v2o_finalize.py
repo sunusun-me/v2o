@@ -30,21 +30,41 @@ def _link_key(s):
     return re.sub(r"[\s\-_—–·・:：,，.。'\"“”‘’()（）\[\]【】]", "", s)
 
 
+class Names(list):
+    """vault 笔记名（排好序的 list，兼容旧用法）+ .aliases {别名: 笔记名}。"""
+    aliases = {}
+
+
 def vault_note_names(vault=None):
-    vault = vault or VAULT
-    if not os.path.isdir(vault):
-        return []
-    return sorted({f[:-3] for _, _, fs in os.walk(vault) for f in fs if f.endswith(".md")})
+    """C4：与 hy4 卡片、Claude 兜底同一个扫描口径（v2o_vindex.scan）。→ Names"""
+    import v2o_vindex
+    idx = v2o_vindex.scan(vault or VAULT)
+    out = Names(sorted(e["name"] for e in idx))
+    out.aliases = v2o_vindex.alias_map(idx)
+    return out
 
 
-def align_links(note, names):
+def unmatched_mode():
+    """未命中 vault 的 [[x]] 怎么办：keep（默认，概念节点，R12031127）| plain（降成纯文本）。V2O_LINK_UNMATCHED 控制。"""
+    return "plain" if os.environ.get("V2O_LINK_UNMATCHED", "").strip().lower() == "plain" else "keep"
+
+
+def align_links(note, names, aliases=None, unmatched=None, keep=()):
     """把写法稍有出入的 [[x]] 对上 vault 里已有笔记的确切文件名（大小写、空格、全半角标点）。
-    两条引擎都经过 finalize，所以在这里统一做（R12031127 第 2 条）。对不上的保持原样：
-    Obsidian 里未建笔记的 [[概念]] 本身就是知识图谱的概念节点，不降级。→ (新笔记, 改写数)"""
+    两条引擎都经过 finalize，所以在这里统一做（R12031127 第 2 条）。
+    C4：命中 frontmatter 别名的也对齐成 [[笔记名|原文]]（aliases 缺省时取 names.aliases）。
+    对不上的默认保持原样：Obsidian 里未建笔记的 [[概念]] 本身就是知识图谱的概念节点，不降级；
+    unmatched="plain"（或 V2O_LINK_UNMATCHED=plain）时降成纯文本，keep 里的名字（本篇、同批互链笔记）除外。
+    → (新笔记, 改写数)"""
+    aliases = getattr(names, "aliases", {}) if aliases is None else aliases
+    unmatched = unmatched or unmatched_mode()
     exact = set(names)
     loose = {}
     for n in names:
         loose.setdefault(_link_key(n), n)
+    for a, n in aliases.items():
+        loose.setdefault(_link_key(a), n)
+    keep_keys = {_link_key(k) for k in keep}
     fixed = 0
 
     def sub(m):
@@ -54,7 +74,11 @@ def align_links(note, names):
             return m[0]
         hit = loose.get(_link_key(target))
         if not hit:
-            return m[0]
+            if unmatched != "plain" or _link_key(target) in keep_keys:
+                return m[0]
+            fixed += 1
+            shown = rest.split("|", 1)[1].strip() if "|" in rest else ""
+            return shown or target.strip()
         fixed += 1
         return f"[[{hit}{rest}]]" if rest else f"[[{hit}|{target}]]"
     return re.sub(r"\[\[([^\]|#]+?)((?:[#|][^\]]*)?)\]\]", sub, note), fixed
@@ -108,12 +132,7 @@ def parse_frontmatter(text):
             return None, "frontmatter 不是键值对"
         return fm, None
     except ImportError:
-        fm = {}
-        for line in m[1].splitlines():
-            if ":" in line and not line.startswith(" "):
-                k, v = line.split(":", 1)
-                fm[k.strip()] = v.strip()
-        return fm, None
+        return {k: _scalar(raw) for k, raw in _fm_blocks(m[1])}, None
     except Exception as e:
         return None, f"frontmatter YAML 解析失败: {e}"
 
@@ -258,6 +277,139 @@ def free_name(base):
     return name
 
 
+def atomic_pair(writes):
+    """C6：把 [(路径, 文本), …] 当一个事务写入。先全部写同目录 .tmp，再逐个 os.replace；
+    中途任何一步失败：已替换的文件还原（原来不存在的删掉，覆盖过的写回旧内容），.tmp 全部清掉，再把异常抛出。"""
+    done, tmps = [], []
+    try:
+        for path, data in writes:
+            tmp = f"{path}.tmp"
+            tmps.append(tmp)
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(data)
+        for path, _ in writes:
+            old = None
+            if os.path.exists(path):
+                with open(path, "rb") as f:
+                    old = f.read()
+            os.replace(f"{path}.tmp", path)
+            done.append((path, old))
+    except BaseException:
+        for path, old in reversed(done):
+            try:
+                if old is None:
+                    os.remove(path)
+                else:
+                    with open(path, "wb") as f:
+                        f.write(old)
+            except OSError:
+                pass
+        for t in tmps:
+            try:
+                os.remove(t)
+            except OSError:
+                pass
+        raise
+
+
+# C5：frontmatter 里确定的字段由脚本从 ctx.json 写，模型写的同名字段一律被覆盖
+FM_ORDER = ["title", "aliases", "source", "channel", "published", "duration", "created", "type", "tags"]
+FM_KEY = re.compile(r"^([A-Za-z_][\w-]*):(.*)$")
+DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+PLAIN = re.compile(r"^[\w\u3400-\u9fff/.-]+$")
+
+
+def fm_fixed(ctx):
+    """→ {字段: 值}；ctx 里没有值的字段不覆盖（保留模型写的，交给 check_note 判）。"""
+    fixed = {"source": ctx.get("url"), "channel": ctx.get("channel"), "published": ctx.get("published"),
+             "duration": ctx.get("duration"), "created": ctx.get("today"), "type": "video-note"}
+    return {k: v for k, v in fixed.items() if v not in (None, "")}
+
+
+def _fm_blocks(raw):
+    """frontmatter 原文 → [(键, 原文值)]；续行（缩进或不像 键:）并入上一个键。"""
+    out = []
+    for line in raw.split("\n"):
+        m = FM_KEY.match(line)
+        if m:
+            out.append([m[1], m[2].strip()])
+        elif out:
+            out[-1][1] += "\n" + line
+    return [tuple(x) for x in out]
+
+
+def _scalar(v):
+    """宽松读一个值：双引号走 JSON 转义，单引号去引号，[a, b] 拆成列表。"""
+    v = v.strip()
+    if v.startswith('"'):
+        try:
+            return json.loads(v)
+        except ValueError:
+            return v[1:-1] if v.endswith('"') and len(v) > 1 else v[1:]
+    if v.startswith("'") and v.endswith("'") and len(v) > 1:
+        return v[1:-1].replace("''", "'")
+    if v.startswith("[") and v.endswith("]"):
+        return [_scalar(x) for x in re.findall(r'"(?:[^"\\]|\\.)*"|[^,]+', v[1:-1]) if x.strip()]
+    return v
+
+
+def yq(v, bare_date=False):
+    """安全的 YAML 标量：JSON 风格双引号字符串本身就是合法 YAML（引号、冒号、换行、# 、[ 都转义）。"""
+    if v is None:
+        return '""'
+    v = str(v)
+    if bare_date and DATE.match(v):
+        return v
+    return json.dumps(v, ensure_ascii=False)
+
+
+def ylist(vals, plain=False):
+    vals = vals if isinstance(vals, list) else [vals]
+    return "[" + ", ".join(str(x) if plain and PLAIN.match(str(x)) else yq(x) for x in vals if str(x).strip()) + "]"
+
+
+def normalize_frontmatter(note, ctx):
+    """确定字段用 ctx 覆盖，title/aliases 重新安全序列化，其余字段（tags、status、canvas…）保留模型原文。
+    → (新笔记, 被纠正的字段列表)。没有 frontmatter 时原样返回，交给 check_note 报错。"""
+    m = re.match(r"^---\n(.*?)\n---\n", note, re.S)
+    if not m:
+        return note, []
+    blocks = _fm_blocks(m[1])
+    try:
+        import yaml
+        parsed = yaml.safe_load(m[1])
+        parsed = parsed if isinstance(parsed, dict) else None
+    except ImportError:
+        parsed = None
+    except Exception:
+        parsed = None  # 模型写坏的 YAML（常见：标题里有未转义的引号或冒号）——按行宽松读
+    val = lambda k, raw: parsed[k] if parsed is not None and k in parsed else _scalar(raw)
+    raw = dict(blocks)
+    fixed = fm_fixed(ctx)
+    fixed_changed = []
+    for k, v in fixed.items():
+        old = raw.get(k)
+        if old is None or str(val(k, old)) != str(v):
+            fixed_changed.append(k)
+    lines = []
+    if "title" in raw:
+        lines.append(f"title: {yq(val('title', raw['title']))}")
+    if "aliases" in raw:
+        a = val("aliases", raw["aliases"])
+        lines.append(f"aliases: {ylist(a) if a not in (None, '') else '[]'}")
+    for k in FM_ORDER[2:8]:
+        if k in fixed:
+            lines.append(f"{k}: {yq(fixed[k], bare_date=k in ('published', 'created'))}")
+        elif k in raw:
+            lines.append(f"{k}: {raw[k]}")
+    if "tags" in raw:
+        lines.append(f"tags: {raw['tags'] if parsed is not None else ylist(val('tags', raw['tags']), plain=True)}")
+    for k, v in blocks:
+        if k not in FM_ORDER:
+            lines.append(f"{k}: {v}")
+    return "---\n" + "\n".join(lines) + "\n---\n" + note[m.end():], fixed_changed
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__); sys.exit(2)
@@ -270,6 +422,9 @@ def main():
     if errs:
         die(errs, warns)
     note = link_timestamps(open(f"{work}/note.md", encoding="utf-8").read(), ctx)
+    note, fm_changed = normalize_frontmatter(note, ctx)
+    if fm_changed:
+        warns.append(f"frontmatter 确定字段由脚本按 ctx.json 写入（纠正/补上：{', '.join(fm_changed)}）")
     note, n_aligned = align_links(note, vault_note_names())
     if n_aligned:
         warns.append(f"已把 {n_aligned} 个双链对上 vault 里已有笔记的确切文件名")
@@ -314,11 +469,8 @@ def main():
               "points": sum(len(s["points"]) for s in spec["sections"]),
               "unverified": note.count("待核实"), "warnings": len(warns), "dry_run": dry}
     if not dry:
-        # 先写临时文件再改名，避免 Obsidian 读到半个文件
-        for path, data in [(result["note"], note),
-                           (result["canvas"], json.dumps(canvas, ensure_ascii=False, indent=2))]:
-            open(path + ".tmp", "w", encoding="utf-8").write(data)
-            os.replace(path + ".tmp", path)
+        # 先写临时文件再改名（Obsidian 读不到半个文件）；笔记和 Canvas 一起成功或一起回滚（C6）
+        atomic_pair([(result["note"], note), (result["canvas"], json.dumps(canvas, ensure_ascii=False, indent=2))])
         json.dump(result, open(f"{work}/result.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     print(json.dumps(result, ensure_ascii=False))
 

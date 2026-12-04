@@ -25,6 +25,7 @@ E = os.environ
 SKILL = E.get("SKILL") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG = E.get("V2O_LOG") or os.path.expanduser("~/.cache/v2o/v2o.log")
 CACHE = E.get("V2O_CACHE") or os.path.expanduser("~/.cache/v2o")
+STATE = runs.state_dir()  # runs.jsonl 等运行历史（C2：从缓存迁出）
 VAULT = E.get("V2O_VAULT", "")
 LLM_MODEL = E.get("V2O_LLM_MODEL", "tencent/hy4-flash:free")
 DIARY_DIGEST = E.get("V2O_DIARY_DIGEST", "0") == "1"  # 学习日记摘要开关，默认关
@@ -164,8 +165,13 @@ def prep_claude(W):
     for f in ["SKILL.md", "REPO.md"] + [f"references/{x}" for x in os.listdir(f"{SKILL}/references") if x.endswith(".md")]:
         if os.path.exists(f"{SKILL}/{f}"):
             shutil.copy(f"{SKILL}/{f}", f"{W}/_skill/")
-    names = sorted({f[:-3] for _, _, fs in os.walk(VAULT) for f in fs if f.endswith(".md")}) if os.path.isdir(VAULT) else []
-    open(f"{W}/vault_index.txt", "w", encoding="utf-8").write("\n".join(names) + "\n")
+    # C4：vault_index.txt 与 hy4 卡片同源（fetch 阶段写的 vault_index.json）；仓库链接或旧缓存没有就现场生成
+    import v2o_vindex
+    j = f"{W}/vault_index.json"  # fetch 刚写的（1 小时内）直接用；仓库链接、旧缓存现场重扫
+    if not os.path.exists(j) or time.time() - os.path.getmtime(j) > 3600:
+        v2o_vindex.write(W, VAULT)
+    elif not os.path.exists(f"{W}/vault_index.txt"):
+        open(f"{W}/vault_index.txt", "w", encoding="utf-8").write(v2o_vindex.to_txt(v2o_vindex.load(W)))
 
 
 SECRET_RE = re.compile(r"KEY|TOKEN|SECRET|PASSW|COOKIE|CREDENTIAL|AUTH", re.I)
@@ -188,7 +194,7 @@ def claude_env():
 def prior_reject_rewrites(vid):
     """这条视频此前「网关拒绝 → Claude 重写仍失败」的次数（读 runs.jsonl）。"""
     n = 0
-    for r in runs.load(f"{CACHE}/runs.jsonl"):
+    for r in runs.load(f"{STATE}/runs.jsonl"):
         st = [(s.get("stage"), s.get("rc")) for s in r.get("stages") or []]
         if r.get("id") == vid and r.get("code") != "ok" and ("hy4", 8) in st and any(k == "claude_rewrite" for k, _ in st):
             n += 1
@@ -374,6 +380,7 @@ def main():
         print(__doc__); sys.exit(2)
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     os.makedirs(CACHE, exist_ok=True)
+    runs.migrate(CACHE, STATE)  # 旧版本把历史放在缓存里：第一次运行时搬到状态目录
     try:  # 上一次的失败原因不能留给这一次（第 3 轮）
         os.remove(f"{CACHE}/.why")
     except OSError:
@@ -392,7 +399,7 @@ def main():
             traceback.print_exc(file=f)
         r = Result("paused", why=f"v2o 内部错误：{type(e).__name__}: {e}（详情见 {LOG}），已暂停", code="internal")
     if E.get("V2O_RUNS", "1") != "0":  # 结构化运行记录，v2o stats 读它
-        runs.record(f"{CACHE}/runs.jsonl", W=TRACE["W"], url=url, kind=TRACE["kind"], status=r.status, code=r.code,
+        runs.record(f"{STATE}/runs.jsonl", W=TRACE["W"], url=url, kind=TRACE["kind"], status=r.status, code=r.code,
                     path=r.path or None, stages=TRACE["stages"], secs=round(time.time() - t0, 1), source="live",
                     **TRACE.get("fetch_fail", {}))
     if r.status == "ok" and TRACE["kind"] == "video" and TRACE["W"] and E.get("V2O_RUNS", "1") != "0":

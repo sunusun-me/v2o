@@ -62,7 +62,7 @@ def find_duplicate(vault, url="", titles=(), skip=()):
     skipped = {os.path.abspath(p) for p in skip}
     by_title = None
     for root, dirs, files in os.walk(vault):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d != "_v2o"]  # _v2o：v2o 自己的报告
         for f in sorted(files):
             path = os.path.join(root, f)
             if not f.endswith(".md") or os.path.abspath(path) in skipped:

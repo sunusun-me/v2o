@@ -64,12 +64,13 @@ v2o publish                 # 维护者用：跑全部测试后同步到公开�
 - **网关预检**：处理视频和跑 canary 前先连一次网关，连不上就直接报错暂停，不白抓字幕；`v2o gateway start` 拉起网关。
 - **失败分流**：网关不可用、配置错误、内部错误时整批暂停，不调 Claude；单条视频被网关拒绝时只影响这一条。
 - **Claude 兜底的权限**：`--restricted`，文件工具只限工作目录，Bash 只放行 finalize，剔除密钥环境变量。用真实 Claude 测过，越界读写和执行代码的尝试全部被拒，见 [docs/ROADMAP.md](docs/ROADMAP.md)。
-- **运行记录**：每条链接的终态写进 `~/.cache/v2o/runs.jsonl`，`v2o stats` 汇总。
+- **运行记录**：每条链接的终态写进 `~/.local/share/v2o/runs.jsonl`（超 5000 行按月归档；清缓存不丢，旧位置首次运行自动迁移），`v2o stats` 汇总。
 
 ## 测试与评测
 
 ```bash
-for t in tests/test_*.py; do python3 "$t" || echo "FAIL $t"; done   # 全部（约 1 分钟）
+python3 tests/run_all.py          # 全部（约 1 分钟）：临时 HOME/XDG 隔离，不碰本机状态；绑不了端口的用例 skip
+v2o doctor                        # 一次查依赖、vault 可写、key 权限、cookie、网关
 
 python3 tests/test_ladder.py    # 假网关 + 假 claude 跑真 bin/v2o（需能绑定本地端口）
 python3 tests/test_lint.py      # 质检规则、可执行内容白名单
@@ -88,6 +89,7 @@ python3 tests/test_card.py      # 发给网关的任务卡（笔记名、不外�
 python3 tests/test_exit_codes.py  # 退出码与 references/exit_codes.tsv 一致（ast 扫描）
 python3 tests/test_series.py    # 合集导入跳过会员视频、收件箱积压提示
 python3 tests/test_outcome.py   # 结果信号：快照与现状比对、rate
+python3 tests/test_doctor.py    # v2o doctor：缺依赖、key 权限、vault 不可写、网关不通
 ```
 
 以上测试都不联网、不花额度。另有：

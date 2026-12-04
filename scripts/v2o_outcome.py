@@ -10,14 +10,19 @@
   v2o_outcome.py init                   给缓存里已有 result.json、vault 里还在的笔记补快照（以「现在」为基线）
   v2o_outcome.py report                 各笔记现状：没动 / 改过（改动比例）/ 挪了 / 改名 / 删了 / status 变了 / 评分
   v2o_outcome.py rate <笔记名或链接片段> good|bad [备注]   想标的时候才标，不强求
-数据: $V2O_CACHE/outcome.jsonl（快照与评分，追加写）、$V2O_CACHE/outcome/<id>.md（写入时的原文）
+数据: $V2O_STATE/outcome.jsonl（快照与评分，追加写）、$V2O_STATE/outcome/<id>.md（写入时的原文）；
+      V2O_STATE 默认 ~/.local/share/v2o，旧版放在 $V2O_CACHE 的会在第一次运行时自动迁过去
 查找: 先在 V2O_DEDUPE_DIR（没有就 V2O_VAULT）里按文件名找，找不到再按 frontmatter 的 source 链接找（改了名也能认出）。
 """
 import collections, difflib, glob, hashlib, json, os, re, sys, time
 
-CACHE = os.path.expanduser(os.environ.get("V2O_CACHE", "~/.cache/v2o"))
-LOG = f"{CACHE}/outcome.jsonl"
-SNAPS = f"{CACHE}/outcome"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import v2o_runs as runs  # noqa: E402
+
+CACHE = os.path.expanduser(os.environ.get("V2O_CACHE", "~/.cache/v2o"))  # 只用来找各工作目录的 result.json
+STATE = runs.state_dir()
+LOG = f"{STATE}/outcome.jsonl"
+SNAPS = f"{STATE}/outcome"
 ROOT = os.path.expanduser(os.environ.get("V2O_DEDUPE_DIR") or os.environ.get("V2O_VAULT") or "~/Documents/Obsidian")
 BIG_EDIT = 0.30  # 改动比例超过它算「大改」
 
@@ -27,7 +32,7 @@ def now():
 
 
 def append(rec):
-    os.makedirs(CACHE, exist_ok=True)
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
     with open(LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
@@ -201,6 +206,7 @@ def rate(key, val, note=""):
 
 def main():
     a = sys.argv[1:] or ["report"]
+    runs.migrate(CACHE, STATE)
     if a[0] == "snap" and len(a) > 1:
         snap(a[1])
     elif a[0] == "init":

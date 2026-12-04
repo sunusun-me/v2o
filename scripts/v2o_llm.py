@@ -32,7 +32,7 @@ import json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from v2o_lint import body_of, fix_title, kp_titles, links, lint, load_work, num_values, trim_links  # noqa: E402
+from v2o_lint import body_of, fix_title, kp_titles, links, lint, load_work, num_values, snap_cites, trim_links  # noqa: E402
 from v2o_ui import ui  # noqa: E402
 
 def envnum(name, default, cast=float):
@@ -158,6 +158,7 @@ def paid_ok(name, tried):
     return False
 
 
+OWN_N = len(CHAIN_SPEC)  # 主人自己排的链（V2O_LLM_MODELS）有几个；后面接的是 VCP 角色兜底
 if not PINNED and os.environ.get("V2O_LLM_EXTEND_ROLE"):
     _have = {x.partition("@")[0] for x in CHAIN_SPEC}
     CHAIN_SPEC = CHAIN_SPEC + [m for m in role_models(os.environ["V2O_LLM_EXTEND_ROLE"]) if m not in _have]
@@ -230,7 +231,13 @@ def model_order():
         else:
             healthy.append((name, lim))
     cooled.sort()
-    return healthy + [(n, l) for _, _, n, l, _ in cooled], [(n, k, int(u - now)) for u, _, n, _, k in cooled]
+    # 冷却中的模型不沉到最底：自己链里的排在「自己链的健康模型」之后、VCP 扩展兜底之前——
+    # 次选、第三选都用不了时，先回头再试首选（冷却期一过它本来就已回到原位）。（2026-12-03 主人要求）
+    names = [x for x, _ in chain]
+    tier = lambda n: 0 if names.index(n) < OWN_N else 1
+    order = ([x for x in healthy if tier(x[0]) == 0] + [(n, l) for _, _, n, l, _ in cooled if tier(n) == 0]
+             + [x for x in healthy if tier(x[0]) == 1] + [(n, l) for _, _, n, l, _ in cooled if tier(n) == 1])
+    return order, [(n, k, int(u - now)) for u, _, n, _, k in cooled]
 
 
 def re_mode():
@@ -401,7 +408,8 @@ def tokens(log):
 
 def parse(txt):
     def grab(a, b):
-        m = re.search(re.escape(a) + r"\s*\n(.*?)\n\s*" + re.escape(b), txt, re.S)
+        # 结束标记前不强求换行：nemotron-3-ultra-550b 实测把 ===CANVAS_JSON_END=== 紧贴在 JSON 末尾（2026-12-03）
+        m = re.search(re.escape(a) + r"\s*\n(.*?)\s*" + re.escape(b), txt, re.S)
         return m[1].strip() if m else None
     note = grab("===NOTE_MD_BEGIN===", "===NOTE_MD_END===")
     if note is None:  # 漏写 NOTE_MD_END（minimax 实测会漏）：以 CANVAS_JSON_BEGIN 为笔记的结束
@@ -414,24 +422,24 @@ def parse(txt):
     return note, cj
 
 
-_CHANNEL_NOTES = {}
+_CHANNEL_NOTES = {}  # 缓存：键 ("idx", W) → 索引条目；键 频道 → 笔记名列表
+
+
+def _vault_index(ctx):
+    """C4：和 Claude 兜底、finalize 同一份 vault 索引（fetch 阶段写的 W/vault_index.json）；没有就现场扫一次。"""
+    import v2o_vindex
+    key = ("idx", ctx.get("work") or "")
+    if key not in _CHANNEL_NOTES:
+        _CHANNEL_NOTES[key] = v2o_vindex.load(ctx.get("work"), VAULT)
+    return _CHANNEL_NOTES[key]
 
 
 def channel_notes(ctx):
-    """同频道已有笔记的文件名（按修改时间从新到旧）。每个频道只扫一次 vault（第 4 轮评审：原来扫两遍）。"""
+    """同频道已有笔记的文件名（按修改时间从新到旧），取自统一 vault 索引；每个工作目录只读/扫一次。"""
     ch = ctx.get("channel", "")
     if ch in _CHANNEL_NOTES:
         return _CHANNEL_NOTES[ch]
-    names = []
-    if VAULT and os.path.isdir(VAULT):
-        try:
-            p = subprocess.run(["rg", "-l", "--glob", "*.md", "-F", f'channel: "{ch}"', VAULT],
-                               capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.TimeoutExpired):  # 没装 rg 或 vault 太大：不查双链也能写，不能因此失败
-            p = subprocess.CompletedProcess([], 1, "", "")
-        paths = [x for x in p.stdout.splitlines() if x.endswith(".md")]  # 文件名常带空格，按行切
-        paths.sort(key=lambda x: os.path.getmtime(x) if os.path.exists(x) else 0, reverse=True)
-        names = [os.path.basename(x)[:-3] for x in paths]
+    names = [e["name"] for e in _vault_index(ctx) if ch and e.get("channel") == ch]
     _CHANNEL_NOTES[ch] = names
     return names
 
@@ -459,7 +467,12 @@ def vault_hits(ctx):
     names = channel_notes(ctx)[:10]
     if not names:
         return "（vault 里没有同频道笔记，按概念名写 [[概念]] 即可）"
-    return "可用作双链的同频道已有笔记，文件名精确如下：\n" + "\n".join(f"- {n}" for n in names)
+    al = {}
+    for e in _vault_index(ctx):
+        if e["name"] in names and e.get("aliases"):
+            al[e["name"]] = e["aliases"][:3]
+    return "可用作双链的同频道已有笔记，文件名精确如下：\n" + "\n".join(
+        f"- {n}" + (f"（别名：{'、'.join(al[n])}）" if n in al else "") for n in names)
 
 
 CTX_PRIVATE = ("work",)  # 本机路径（含用户名），模型用不到，不发给网关（第五轮 #9）
@@ -513,9 +526,21 @@ def fix_canvas(cj):
     return (json.dumps(spec, ensure_ascii=False, indent=1), notes) if notes else (cj, [])
 
 
+def snap_ts(W, note, log=None, stage=""):
+    """模型稿进门先做时间戳吸附（v2o_lint.snap_cites）；读不到字幕就原样返回。"""
+    try:
+        _, lines, _ = load_work(W)
+    except OSError:
+        return note
+    note, moved = snap_cites(note, lines)
+    if moved and log is not None:
+        log["steps"].append({"snap_ts": moved[:20], "n": len(moved), "stage": stage})
+    return note
+
+
 def write(W, note, cj):
-    open(f"{W}/note.md", "w", encoding="utf-8").write(note)
-    open(f"{W}/canvas_spec.json", "w", encoding="utf-8").write(cj)
+    from v2o_finalize import atomic_pair  # 用时再导入，避免模块加载顺序耦合（C6）
+    atomic_pair([(f"{W}/note.md", note), (f"{W}/canvas_spec.json", cj)])
 
 
 def finalize(W, dry):
@@ -771,8 +796,15 @@ def main():
         print(f"v2o_llm: {why}（" + ("；".join(f"{t['model']}={t['kind']}" for t in tried) or "模型链为空") + "）",
               file=sys.stderr)
         sys.exit(rc)  # exit: 1,6,7,8
+    note = snap_ts(W, note, log, "draft")
     write(W, note, cj)
     snap("draft")
+    try:  # 2026-12-03 nightbench：记下这份网关初稿出自哪个模型（只加保存，不改行为）
+        served = next((c.get("model") for c in reversed(log["calls"]) if isinstance(c, dict) and c.get("model")), None)
+        with open(f"{W}/drafts/{stamp}-draft.meta.json", "w", encoding="utf-8") as fh:
+            json.dump({"model": log.get("model"), "served": served, "stamp": stamp}, fh, ensure_ascii=False)
+    except OSError:
+        pass
     issues, stats = lint(note, W)
     kinds = [k for k, n in (("啰嗦", stats["over_n"]), ("遗漏", stats["under_n"]), ("事实", stats["ground_n"])) if n]
     ui.line(f"  {'!' if issues else '✓'} 质检  {'、'.join(kinds) + ' → 修订' if issues else '无问题'}"
@@ -788,6 +820,7 @@ def main():
         with ui.stage(f"{short()} 修订") as st:
             try:
                 n2, c2 = parse(chat(edit_msgs, log["calls"], st, think=REASONING != "none"))
+                n2 = snap_ts(W, n2, log, "revise") if n2 else n2
             except Exception as e:
                 n2 = c2 = None; log["steps"].append(f"revise 调用失败: {e}"); st.fail = str(e)
             if n2 and c2:
@@ -854,6 +887,7 @@ def main():
         try:
             with ui.stage(f"{short()} 修错第 {rnd + 1} 轮") as st:
                 n3, c3 = parse(chat(fix, log["calls"], st, think=REASONING != "none"))
+                n3 = snap_ts(W, n3, log, f"fix{rnd + 1}") if n3 else n3
                 st.done = tokens(log["calls"])
         except Exception as e:
             log["steps"].append(f"fix 调用失败: {e}"); break

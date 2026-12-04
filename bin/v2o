@@ -21,9 +21,12 @@
 #                              stats 看各前沿模型的评审胜率（投票必须你本人做）
 #   v2o models [reset [模型…]]    模型链状态（降级、冷却、上次成功）；reset 清除记录
 #   v2o log [-f]               看日志；-f 实时跟随，本轮跑完自动退出
-#   v2o stats [--days N]       运行统计：原因码、成功路径、各阶段耗时、初稿质量漂移（读 $V2O_CACHE/runs.jsonl）
+#   v2o stats [--days N]       运行统计：原因码、成功路径、各阶段耗时、初稿质量漂移（读 $V2O_STATE/runs.jsonl 及按月归档）
 #   v2o canary [report|rebase] 固定 3 条缓存视频各重跑 hy4 2 次，和冻结基线比（发现模型被悄悄换掉）；
 #                              report 只看结果；rebase 在有意改了模型 / 提示词 / 质检规则后重设基线
+#   v2o nightbench [status|tick|report|set]  夜跑模型效能评测：基线 Nemotron 550B 对比各免费模型，报告在 vault/_v2o/
+#                              tick 由 agent-vault 的 night.py 夜里自动调；手动试跑：v2o nightbench tick --now --fg
+#   v2o doctor                 一次查依赖、vault 可写、key 权限、cookie、网关（新机器 / 出问题先跑它）
 #   v2o fetch <URL>            只抓取/克隆（调试用，不调模型）
 #   v2o gateway [start|stop]   看 hy4 网关（new-api）是否在线；start 用 detached-run 拉起（请在 Terminal.app 里运行）；
 #                              stop 只停由 start 拉起的那个
@@ -50,6 +53,7 @@ if [ ! -f "$V2O_INBOX" ]; then  # 改过文件名但 config 没跟上：自动�
   done
 fi
 export V2O_CACHE="${V2O_CACHE:-$HOME/.cache/v2o}"
+export V2O_STATE="${V2O_STATE:-${XDG_DATA_HOME:-$HOME/.local/share}/v2o}"  # 运行历史（runs/outcome/canary），清缓存不丢
 export V2O_COOKIES_BROWSER="${V2O_COOKIES_BROWSER:-}"
 export V2O_COOKIES_FILE="${V2O_COOKIES_FILE:-}"
 V2O_MODEL="${V2O_MODEL:-opus}"          # Claude 兜底模型（仓库链接始终用它）
@@ -224,16 +228,18 @@ case "$1" in
   status) echo "收件箱：$V2O_INBOX"; python3 "$SKILL/scripts/v2o_inbox.py" list "$V2O_INBOX" | cut -f1,3 | sed 's/^/  待办 /'
           python3 "$SKILL/scripts/v2o_inbox.py" age "$V2O_INBOX"; python3 "$SKILL/scripts/v2o_inbox.py" out "$V2O_INBOX"
           schedule; python3 "$SKILL/scripts/v2o_gateway.py" status
-          python3 "$SKILL/scripts/v2o_runs.py" last "$V2O_CACHE/runs.jsonl"; echo "--- 最近日志 ---"; tail -n 15 "$LOG" 2>/dev/null ;;
+          python3 "$SKILL/scripts/v2o_runs.py" last "$V2O_STATE/runs.jsonl"; echo "--- 最近日志 ---"; tail -n 15 "$LOG" 2>/dev/null ;;
   skip)   shift; python3 "$SKILL/scripts/v2o_inbox.py" skip "$V2O_INBOX" "$@" ;;
   unskip) shift; python3 "$SKILL/scripts/v2o_inbox.py" unskip "$V2O_INBOX" "$@" ;;
   models) shift; if [ "${1:-}" = reset ]; then shift; python3 "$SKILL/scripts/v2o_llm.py" --models-reset "$@"; else python3 "$SKILL/scripts/v2o_llm.py" --models; fi ;;
   publish|-p) shift; python3 "$SKILL/scripts/v2o_publish.py" "$@" ;;
   review) shift; python3 "$SKILL/scripts/v2o_review.py" "${@:-stats}" ;;
   log)    shift; show_log "${1:-}" ;;
-  stats)  shift; python3 "$SKILL/scripts/v2o_runs.py" stats "$V2O_CACHE/runs.jsonl" "$@" ;;
+  stats)  shift; python3 "$SKILL/scripts/v2o_runs.py" stats "$V2O_STATE/runs.jsonl" "$@" ;;
   canary) shift; case "${1:-run}" in report|rebase) python3 "$SKILL/scripts/v2o_canary.py" "$@";; run) shift; python3 "$SKILL/scripts/v2o_canary.py" run "$@";; *) python3 "$SKILL/scripts/v2o_canary.py" run "$@";; esac ;;
   gateway) shift; python3 "$SKILL/scripts/v2o_gateway.py" "${1:-status}" ;;
+  doctor) shift; python3 "$SKILL/scripts/v2o_doctor.py" "$@" ;;
+  nightbench) shift; python3 "$SKILL/scripts/v2o_nightbench.py" "${@:-status}" ;;
   fetch)  shift; case "$1" in *github.com/*) python3 "$SKILL/scripts/r2o_fetch.py" "$1" $REFRESH;; *) python3 "$SKILL/scripts/v2o_fetch.py" "$1" $REFRESH;; esac ;;
   schedule) shift; schedule "${1:-}" ;;
   series|-s) shift; lock; python3 "$SKILL/scripts/v2o_series.py" "$V2O_INBOX" "$V2O_DEDUPE_DIR" "$@" ;;

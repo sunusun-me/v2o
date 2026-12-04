@@ -101,5 +101,86 @@ class Runs(unittest.TestCase):
         self.assertEqual(R.backfill(cache, self.p), 0)
 
 
+class StateMigrate(unittest.TestCase):  # C2：状态从缓存迁出 + 首次自动迁移
+    def setUp(self):
+        self.d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, self.d, True)
+        self.cache, self.state = f"{self.d}/cache", f"{self.d}/state"
+        os.makedirs(self.cache)
+
+    def test_state_dir_precedence(self):
+        old = {k: os.environ.get(k) for k in ("V2O_STATE", "XDG_DATA_HOME", "HOME")}
+        try:
+            os.environ.pop("V2O_STATE", None); os.environ.pop("XDG_DATA_HOME", None); os.environ["HOME"] = "/nonexistent"
+            self.assertEqual(R.state_dir(), "/nonexistent/.local/share/v2o")
+            os.environ["XDG_DATA_HOME"] = "/x"
+            self.assertEqual(R.state_dir(), "/x/v2o")
+            os.environ["V2O_STATE"] = "/s"
+            self.assertEqual(R.state_dir(), "/s")
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+    def test_moves_when_only_old_exists(self):
+        open(f"{self.cache}/runs.jsonl", "w").write('{"id": "a"}\n')
+        open(f"{self.cache}/canary.jsonl", "w").write('{"rebase": "x"}\n')
+        os.makedirs(f"{self.cache}/outcome"); open(f"{self.cache}/outcome/a.md", "w").write("快照")
+        os.makedirs(f"{self.cache}/youtube-A")  # 普通缓存不动
+        moved = R.migrate(self.cache, self.state)
+        self.assertEqual(sorted(moved), ["canary.jsonl", "outcome", "runs.jsonl"])
+        self.assertEqual(open(f"{self.state}/runs.jsonl").read(), '{"id": "a"}\n')
+        self.assertTrue(os.path.exists(f"{self.state}/outcome/a.md"))
+        self.assertFalse(os.path.exists(f"{self.cache}/runs.jsonl"))
+        self.assertTrue(os.path.isdir(f"{self.cache}/youtube-A"))
+
+    def test_never_overwrites_existing_target(self):
+        open(f"{self.cache}/runs.jsonl", "w").write("old\n")
+        os.makedirs(self.state); open(f"{self.state}/runs.jsonl", "w").write("new\n")
+        self.assertEqual(R.migrate(self.cache, self.state), [])
+        self.assertEqual(open(f"{self.state}/runs.jsonl").read(), "new\n")
+        self.assertEqual(open(f"{self.cache}/runs.jsonl").read(), "old\n")  # 旧文件原样保留
+
+    def test_idempotent_and_missing_cache(self):
+        open(f"{self.cache}/runs.jsonl", "w").write("x\n")
+        self.assertEqual(R.migrate(self.cache, self.state), ["runs.jsonl"])
+        self.assertEqual(R.migrate(self.cache, self.state), [])
+        self.assertEqual(R.migrate(f"{self.d}/nope", self.state), [])
+        self.assertEqual(R.migrate(self.state, self.state), [])
+
+
+class Rotate(unittest.TestCase):  # C2：runs.jsonl 超 5000 行按月归档
+    def setUp(self):
+        self.d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, self.d, True)
+        self.p = f"{self.d}/runs.jsonl"
+
+    def test_rotate_over_limit(self):
+        import time as _t
+        this = _t.strftime("%Y-%m")
+        with open(self.p, "w") as f:
+            for i in range(4000):
+                f.write(json.dumps({"ts": "2020-01-15T10:00:00", "code": "ok", "source": "live"}) + "\n")
+            for i in range(1000):
+                f.write(json.dumps({"ts": f"{this}-01T10:00:00", "code": "fetch_no_subs", "source": "live"}) + "\n")
+        self.assertTrue(R.record(self.p, code="ok", source="live"))  # 第 5001 行触发轮转
+        arch = f"{self.d}/runs-2020-01.jsonl"
+        self.assertEqual(R.archives(self.p), [arch])
+        self.assertEqual(sum(1 for _ in open(arch)), 4000)
+        main = R.load(self.p)
+        self.assertEqual(len(main), 1001)
+        self.assertTrue(all(r["ts"].startswith(this) for r in main))
+        allrows = R.load(self.p, with_archives=True)  # stats 仍能读到跨月数据
+        self.assertEqual(len(allrows), 5001)
+        self.assertIn("记录 5001 条", R.stats(allrows))
+        self.assertEqual(len(R.load(self.p, days=30, with_archives=True)), 1001)  # --days 只读覆盖到的月份
+
+    def test_no_rotate_under_limit(self):
+        for _ in range(3):
+            R.record(self.p, code="ok", ts="2020-01-01T00:00:00")
+        self.assertEqual(R.rotate(self.p, limit=5), 0)
+        self.assertEqual(R.archives(self.p), [])
+        self.assertEqual(R.rotate(self.p, limit=2, month="2099-01"), 3)  # 超限才归档
+        self.assertEqual(len(R.load(self.p)), 0)
+        self.assertEqual(len(R.load(self.p, with_archives=True)), 3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

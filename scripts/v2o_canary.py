@@ -8,7 +8,8 @@
   v2o_canary.py rebase [--run] [原因]  有意改了模型 / 提示词 / 质检规则后重设基线；--run 立刻跑满新基线（8 轮）
   v2o_canary.py seed <bench目录>…  把已有的 v2o_bench.py 输出导入历史（建立基线用）
 视频: V2O_CANARY_IDS（空格分隔的缓存目录名），默认一条讲座、一条访谈、一条叙事类。
-历史: $V2O_CACHE/canary.jsonl，每行一次（视频 × 运行）的结果，带模型名、提示词和质检规则的哈希。
+模型: 固定一个，不跟模型链降级走：V2O_CANARY_MODEL > V2O_LLM_MODEL > V2O_LLM_MODELS 链头（见 pinned_model）。
+历史: $V2O_STATE/canary.jsonl（默认 ~/.local/share/v2o；rebase 标记也在里面，即基线），每行一次（视频 × 运行）的结果，带模型名、提示词和质检规则的哈希。
 判定: 见 report()：冻结基线（rebase 之后每条最早 10 次成功）+ 最新一批的对数比值均值，单侧下降超过 1.96·SE 才告警。
       2026-11-29 实测基线对数标准差：知识点 0.13–0.15、字数 0.09–0.11；3 条 × 2 次时模拟误报约 5%、检出 25% 下降约 99%。
       退出码非 0、网关返回的模型名与基线多数不同，逐条告警。提示词或质检规则哈希与基线不同会注明（那是我们自己改的）。
@@ -17,8 +18,12 @@ import collections, glob, hashlib, json, math, os, statistics, subprocess, sys, 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.dirname(HERE)
-CACHE = os.path.expanduser(os.environ.get("V2O_CACHE", "~/.cache/v2o"))
-HIST = f"{CACHE}/canary.jsonl"
+sys.path.insert(0, HERE)
+import v2o_runs as runs  # noqa: E402
+
+CACHE = os.path.expanduser(os.environ.get("V2O_CACHE", "~/.cache/v2o"))  # bench 原始输出（可丢）
+STATE = runs.state_dir()
+HIST = f"{STATE}/canary.jsonl"
 IDS = (os.environ.get("V2O_CANARY_IDS") or "youtube-R4KL-xeNYZE youtube-XDCnpgTcQMo bilibili-BV1Toxx6nEAd").split()
 MIN_HIST = 8      # 每条视频基线至少几次成功才判定（第六轮 #2：5 次时 σ 估计误差约 20%）
 BASE_N = 10       # 基线取 rebase 之后每条视频最早的几次成功，之后冻结
@@ -28,6 +33,17 @@ SIGMA_WARN = 0.25  # σ 超过它时 3×2 的功效明显下降，提示加跑
 BLIND_FLOOR = 0.60  # 建新基线期间，相对旧基线降到这以下才告警（只抓大幅退化）
 REBASE_DROP = 0.75  # 新基线建好后，若比旧基线低到这以下，提醒确认是不是预期的变化
 RUNS = int(os.environ.get("V2O_CANARY_RUNS", "2"))  # 每次 v2o canary 默认跑几轮（3 条 × 2 = 6 次）
+
+
+def pinned_model(env=None):
+    """canary 固定跑哪个模型（2026-12-03）：V2O_CANARY_MODEL > V2O_LLM_MODEL > V2O_LLM_MODELS 链头；都没有 → None（沿用 v2o_llm 默认）。
+    canary 要抓的是「同一个模型被悄悄换了」；跟着模型链走，链降级（冷却 / vcp bench 判不可用）会被误报成模型退化。"""
+    env = os.environ if env is None else env
+    for k in ("V2O_CANARY_MODEL", "V2O_LLM_MODEL"):
+        if (v := (env.get(k) or "").strip()):
+            return v
+    chain = [x.strip() for x in (env.get("V2O_LLM_MODELS") or "").split(",") if x.strip()]
+    return chain[0] if chain else None
 
 
 def sha(path):
@@ -60,7 +76,7 @@ def rows_from_bench(out, source, batch=None):
 
 
 def append(rows):
-    os.makedirs(CACHE, exist_ok=True)
+    os.makedirs(os.path.dirname(HIST), exist_ok=True)
     with open(HIST, "a", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -197,6 +213,7 @@ def report(hist):
 
 def main():
     a = sys.argv[1:] or ["report"]
+    runs.migrate(CACHE, STATE)
     if a[0] == "run":
         sys.path.insert(0, HERE)
         import v2o_gateway as gateway
@@ -205,9 +222,13 @@ def main():
             sys.exit(6)
         n = int(a[a.index("--runs") + 1]) if "--runs" in a else RUNS
         batch = time.strftime("%Y%m%d-%H%M%S")
+        env = dict(os.environ)
+        if (pm := pinned_model()):
+            env["V2O_LLM_MODEL"] = pm
+            print(f"canary 固定模型：{pm}（V2O_CANARY_MODEL 可改）", file=sys.stderr)
         for i in range(n):
             out = f"{CACHE}/canary/{time.strftime('%Y%m%d-%H%M%S')}"
-            p = subprocess.run(["python3", f"{HERE}/v2o_bench.py", out, *IDS, "-j", str(len(IDS))])
+            p = subprocess.run(["python3", f"{HERE}/v2o_bench.py", out, *IDS, "-j", str(len(IDS))], env=env)
             rows = rows_from_bench(out, "live", batch)
             if not rows:
                 print(f"第 {i + 1} 轮没有产出 bench.json（v2o_bench 退出码 {p.returncode}），停止", file=sys.stderr)

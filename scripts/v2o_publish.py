@@ -161,9 +161,13 @@ def run_tests(dst):
         why = ""
         try:
             # 测试要在「出厂默认」下跑：去掉本机 config.sh 导出的 V2O_* 开关，否则本机配置（如 V2O_LLM_EXTEND_ROLE）会污染断言
-            clean = {k: v for k, v in os.environ.items() if not k.startswith("V2O_")}
-            p = subprocess.run([sys.executable, "-I", f"tests/{t}"], cwd=dst, capture_output=True, text=True,
-                               timeout=TEST_TIMEOUT, env=clean)
+            # C3 测试密封：与 tests/run_all.py 同口径，每个文件一个临时 HOME/XDG_*，不读写本机真实状态
+            clean = {k: v for k, v in os.environ.items() if not k.startswith(("V2O_", "XDG_"))}
+            with tempfile.TemporaryDirectory(prefix="v2o-pub-home-") as h:
+                clean.update(HOME=h, PYTHONDONTWRITEBYTECODE="1", XDG_CONFIG_HOME=f"{h}/.config",
+                             XDG_CACHE_HOME=f"{h}/.cache", XDG_DATA_HOME=f"{h}/.local/share", XDG_STATE_HOME=f"{h}/.local/state")
+                p = subprocess.run([sys.executable, "-I", f"tests/{t}"], cwd=dst, capture_output=True, text=True,
+                                   timeout=TEST_TIMEOUT, env=clean)
             out = p.stdout + p.stderr
             m = re.findall(r"^Ran (\d+) tests? in", out, re.M)
             ran = int(m[-1]) if m else 0

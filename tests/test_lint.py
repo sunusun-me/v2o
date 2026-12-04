@@ -5,7 +5,7 @@ import json, os, sys, tempfile, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
 from v2o_finalize import unsafe_content  # noqa: E402
-from v2o_lint import cites, fix_title, ground, kp_chars_median, under  # noqa: E402
+from v2o_lint import cites, fix_title, ground, kp_chars_median, snap_cites, under  # noqa: E402
 
 CTX = {"title": "Spanda Kārikā 精读", "channel": "snowsir", "description": ""}
 
@@ -19,6 +19,10 @@ class Ground(unittest.TestCase):
     # 评审反例 1：子串比较让 100 混进 1000
     def test_number_not_substring(self):
         self.assertIn("100万", "".join(toks("- 用户规模 100 万人", "[00:01] 用户规模1000万人")).replace(" ", ""))
+
+    def test_year_dot_month_matches_cn_date(self):  # 2026-12-03：「2026.1」↔「2026年1月」
+        self.assertEqual(toks("- 排列从 2026.1 持续到 2027.7", "[00:01] 这次排列从2026年1月持续到2027年7月左右"), [])
+        self.assertIn("2026.1", toks("- 排列从 2026.1 开始", "[00:01] 这次排列明年开始"))
 
     # 评审反例 2：中文数字
     def test_chinese_numeral_matches_arabic(self):
@@ -211,6 +215,29 @@ class Unsafe(unittest.TestCase):
 
     def test_line_number_reported(self):
         self.assertIn("第 3 行", unsafe_content("a\nb\n<script>\n")[0])
+
+
+class Snap(unittest.TestCase):  # 2026-12-03：nemotron-550b 编时间戳 [01:50]，字幕里最近的是 [01:37]
+    LINES = [(97, "a"), (140, "b"), (3600 + 125, "c")]
+
+    def test_snaps_within_tol(self):
+        n, mv = snap_cites("---\ntitle: x\n---\n- **甲** [01:50] 说明", self.LINES, tol=30)
+        self.assertIn("[01:37]", n); self.assertEqual(mv, [("01:50", "01:37")])
+
+    def test_leaves_far_and_close(self):  # ≤5 秒本来就算对；超出 tol 不动，留给 cites 报
+        body = "---\ntitle: x\n---\n[01:39] 与 [05:00]"
+        n, mv = snap_cites(body, self.LINES, tol=30)
+        self.assertEqual(n, body); self.assertEqual(mv, [])
+
+    def test_hour_format_and_link(self):
+        n, _ = snap_cites("[1:02:20](https://youtu.be/x?t=3740) 尾", self.LINES, tol=30)
+        self.assertEqual(n, "[1:02:05](https://youtu.be/x?t=3725) 尾")
+
+    def test_frontmatter_untouched_and_cites_clean(self):
+        note = "---\ntitle: \"[01:50]\"\n---\n- **甲** [01:50] 说明"
+        n, _ = snap_cites(note, self.LINES, tol=30)
+        self.assertTrue(n.startswith("---\ntitle: \"[01:50]\""))
+        self.assertEqual(cites(n, "", self.LINES)[0], [])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

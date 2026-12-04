@@ -307,6 +307,10 @@ def ground(note, tr, ctx=None):
                 unit = m[2].strip()
                 omit_k = ((not unit and v >= 1000 and (v / 1000) % 1 and round(v / 1000, 6) in ref_nums)
                           or (unit in ("k", "K", "M", "B") and float(m[1]) in ref_nums))  # 英文口语常省略量级
+                # 年.月 写法：笔记「2026.1」、字幕「2026年1月」（2026-12-03 canary 每轮误报）——年份在字幕里就算有据
+                ym = not unit and re.fullmatch(r"((?:19|20)\d{2})\.(0?[1-9]|1[0-2])", m[1])
+                if ym and float(ym[1]) in ref_nums:
+                    continue
                 if v >= 10 and v not in ref_nums and not omit_k:
                     toks.append(m[0].strip())
             for ph in re.findall(r"[A-Za-z][A-Za-z\-]*(?: [A-Za-z][A-Za-z\-]*)*", deaccent(l)):
@@ -337,6 +341,35 @@ def ground(note, tr, ctx=None):
                         break
         miss += [(x, line.strip()[:60]) for x in dict.fromkeys(toks)]
     return miss
+
+
+def snap_cites(note, lines, tol=None):
+    """4a 的确定性修复（2026-12-03，nemotron-550b 常把 [01:37] 写成 [01:50]）：
+    正文里离最近字幕行首 5 秒以上、tol 秒以内的引用，吸附到那个行首（链接里的 t= 一起改）。超出 tol 的不动，留给 cites() 报。
+    返回 (新笔记, [(原, 新), …])。只改正文，不碰 frontmatter。"""
+    tol = float(os.environ.get("V2O_SNAP_TOL", "30")) if tol is None else tol
+    starts = sorted({int(t) for t, _ in lines})
+    if not starts or tol <= 5:
+        return note, []
+    head, body = "", note
+    if note.startswith("---"):
+        parts = note.split("---", 2)
+        if len(parts) == 3:
+            head, body = "---" + parts[1] + "---", parts[2]
+    moved = []
+
+    def fix(m):
+        sec = to_sec(m[1])
+        near = min(starts, key=lambda x: abs(x - sec))
+        if not 5 < abs(near - sec) <= tol:
+            return m[0]
+        new = hms(near)
+        moved.append((m[1], new))
+        link = re.sub(r"([?&#]t=)\d+s?", lambda k: f"{k[1]}{near}", m[2]) if m[2] else ""
+        return f"[{new}]{link}"
+
+    body = TS.sub(fix, body)
+    return head + body, moved
 
 
 def cites(note, tr, lines):

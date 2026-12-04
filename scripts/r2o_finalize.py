@@ -11,7 +11,7 @@
 import glob, json, os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from v2o_finalize import VAULT, BAD, parse_frontmatter, check_spec, build_canvas, die, unsafe_content  # noqa: E402
+from v2o_finalize import VAULT, BAD, parse_frontmatter, check_spec, build_canvas, die, unsafe_content, atomic_pair  # noqa: E402
 
 REPO_DIR = os.environ.get("V2O_REPO_DIR", "repos")
 REF_RE = re.compile(r"(?<![\[\w])\[((?:[\w.@+-]+/)*[\w.@+-]+):(\d+)(?:-(\d+))?\](?![(\]])")
@@ -173,9 +173,7 @@ def main():
         print("⚠️ ", w, file=sys.stderr)
     if not dry:
         os.makedirs(folder, exist_ok=True)
-        for path, data in writes:
-            open(path + ".tmp", "w", encoding="utf-8").write(data)
-            os.replace(path + ".tmp", path)
+        atomic_pair(writes)  # 总览、模块笔记、Canvas 一起成功或一起回滚（C6）
         json.dump(result, open(f"{work}/result.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     print(json.dumps(result, ensure_ascii=False))
 

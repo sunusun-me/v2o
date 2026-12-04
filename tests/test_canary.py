@@ -37,6 +37,13 @@ class Canary(unittest.TestCase):
     def tearDown(self):
         C.IDS = self.ids
 
+    def test_pinned_model(self):  # 2026-12-03：canary 固定链头，不随链降级换模型
+        self.assertEqual(C.pinned_model({"V2O_LLM_MODELS": " a:free , b "}), "a:free")
+        self.assertEqual(C.pinned_model({"V2O_LLM_MODELS": "a,b", "V2O_LLM_MODEL": "c"}), "c")
+        self.assertEqual(C.pinned_model({"V2O_LLM_MODELS": "a,b", "V2O_LLM_MODEL": "c", "V2O_CANARY_MODEL": "d"}), "d")
+        self.assertEqual(C.pinned_model({"V2O_CANARY_MODEL": "  ", "V2O_LLM_MODELS": "a"}), "a")
+        self.assertIsNone(C.pinned_model({}))
+
     def test_rows_from_bench(self):
         d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
         os.makedirs(f"{d}/{VID}")

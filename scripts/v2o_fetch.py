@@ -323,7 +323,19 @@ def ar_bili_meta(bvid, url):
     log("元数据来自 Agent Reach（yt-dlp 失败）")
     return {"id": v.get("bvid") or bvid, "title": v.get("title"), "uploader": (v.get("owner") or {}).get("name"),
             "duration": v.get("duration_seconds") or 0, "description": v.get("description") or "",
-            "webpage_url": v.get("url") or url, "extractor": "BiliBili", "v2o_source": "agent-reach"}
+            "webpage_url": v.get("url") or url, "extractor": "BiliBili", "v2o_source": "agent-reach",
+            **_ar_stats(v)}
+
+
+def _ar_stats(v):
+    """Agent Reach 的热度字段 → yt-dlp 同名字段（只补存，缺的不写；供 v2o nightbench 选题加权）。"""
+    st = v.get("stat") if isinstance(v.get("stat"), dict) else {}
+    g = lambda *ks: next((x for x in (v.get(k, st.get(k)) for k in ks) if isinstance(x, (int, float))), None)
+    out = {"view_count": g("view", "view_count", "play"), "like_count": g("like", "like_count"),
+           "comment_count": g("reply", "comment_count"), "repost_count": g("share", "repost_count"),
+           "favorite_count": g("favorite", "favorite_count"), "coin_count": g("coin", "coin_count"),
+           "danmaku_count": g("danmaku", "danmaku_count"), "timestamp": g("pubdate", "timestamp")}
+    return {k: x for k, x in out.items() if x is not None}
 
 
 def ar_logged_in():
@@ -579,6 +591,11 @@ def main():
         "transcript_chars": os.path.getsize(f"{work}/transcript.md"),
     }
     atomic_write(f"{work}/ctx.json", json.dumps(ctx, ensure_ascii=False, indent=2))
+    try:  # C4：vault 链接索引在这里统一生成一次，hy4 卡片与 Claude 兜底共用（只读 vault；失败不影响抓取）
+        import v2o_vindex
+        v2o_vindex.write(work, os.path.expanduser(os.environ.get("V2O_VAULT", "")))
+    except Exception as e:  # noqa: BLE001
+        log("vault 索引生成失败（不影响抓取，后面会现场扫描）:", e)
     print(work)
 
 

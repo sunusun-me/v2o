@@ -59,6 +59,19 @@ class Unit(unittest.TestCase):
         m.mark_model("a", "ok")  # 恢复后回到原位
         self.assertEqual([n for n, _ in m.model_order()[0]], ["a", "b", "c"])
 
+    def test_cooled_own_model_stays_above_extension(self):  # 2026-12-03：首选冷却只退到自己链之后，不沉到 VCP 兜底之下
+        router = f"{self.d}/router.json"
+        with open(router, "w") as f:
+            json.dump({"presets": {"R": {"defaultModel": "x", "fallbackModels": ["y"]}}}, f)
+        m = self.llm(V2O_LLM_MODELS="a,b", V2O_LLM_EXTEND_ROLE="R", V2O_VCP_ROUTER=router)
+        self.assertEqual([n for n, _ in m.model_order()[0]], ["a", "b", "x", "y"])
+        m.mark_model("a", "busy", "429 quota")
+        self.assertEqual([n for n, _ in m.model_order()[0]], ["b", "a", "x", "y"])  # 次选用完，先回头试首选
+        m.mark_model("x", "busy", "503")
+        self.assertEqual([n for n, _ in m.model_order()[0]], ["b", "a", "y", "x"])  # 扩展模型冷却只在扩展段内后移
+        m.mark_model("a", "ok")
+        self.assertEqual([n for n, _ in m.model_order()[0]], ["a", "b", "y", "x"])
+
     def test_protocol_needs_strikes(self):
         m = self.llm(V2O_LLM_MODELS="a,b")
         m.mark_model("a", "protocol", "x")
@@ -115,6 +128,8 @@ class Unit(unittest.TestCase):
         no_end = f"===NOTE_MD_BEGIN===\n{note}\n===CANVAS_JSON_BEGIN===\n{cj}\n===CANVAS_JSON_END==="
         self.assertEqual(m.parse(no_end), (note, cj))  # minimax 实测漏写 NOTE_MD_END
         self.assertEqual(m.parse(f"===NOTE_MD_BEGIN===\n{note}\n"), (None, None))  # 缺 Canvas 仍算不合协议
+        glued = f"===NOTE_MD_BEGIN===\n{note}\n===NOTE_MD_END===\n===CANVAS_JSON_BEGIN===\n{cj}===CANVAS_JSON_END===\n"
+        self.assertEqual(m.parse(glued), (note, cj))  # nemotron-550b 实测：END 标记紧贴 JSON 同一行
 
     def test_bad_ctx_spec_is_config_error(self):
         m = self.llm(V2O_LLM_MODELS="a@big")
